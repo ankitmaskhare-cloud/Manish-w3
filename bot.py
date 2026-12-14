@@ -1,981 +1,937 @@
 import os
 import json
 import logging
-import re
 import threading
-import subprocess
-import html
-from datetime import datetime
+import random
+import re
+import requests
 from flask import Flask
-from telebot import TeleBot, types
-from telebot.apihelper import ApiTelegramException
+import telebot
+from telebot import types
 from telebot.types import MessageEntity
 
-BOT_TOKEN = "9010876911:AAHgqBnfBl-xWg1mlscyMjkRHCysvbskxdo"
+# ═════════════════════════════════════════════
+# CONFIG
+# ═════════════════════════════════════════════
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "9010876911:AAHgqBnfBl-xWg1mlscyMjkRHCysvbskxdo")
 ADMIN_IDS = [8498419947, 7110890463]
+API_URL = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
-# 📁 RENDER SAFE PATH
 DATA_FILE = os.path.join(os.getcwd(), "data.json")
-WELCOME_DIR = os.path.join(os.getcwd(), "welcome_files")
-os.makedirs(WELCOME_DIR, exist_ok=True)
 
-# 💎 PREMIUM EMOJIS
-# Hardcoded map hata diya. Ab premium emoji data.json ke "premium_emoji_map" me rehte hain
-# (admin panel > Learn Emoji se sikhaye jaate hain) aur admin ke bheje exact premium emoji (ID + position) save hote hain.
-
-COLOR_MAP = {"blue": "primary", "green": "success", "red": "danger"}
-
-DEFAULT_CAPTIONS = {
-    "video": "✅How to Use ✅\n  Pls Video Ko Pura Dekhna\n        ✅ Setup Video ✅\n\n✅ yeh working hy  ✅",
-    "document": "📥 📌 🎥\n\n👆 DOWNLOAD & USE FAST 💸\n\n💎 yeh must hy  💎\n\n🔥 nice work 🔥",
-    "photo": "✅✅✅✅✅✅✅✅\n\n✅ DOWNLOAD & USE FAST ✅\n\n✅ yeh must hy  ✅\n\n✅ must   ✅",
-    "voice": "✅ Voice Message ✅",
-    "audio": "✅ Audio File ✅"
-}
-
-logging.basicConfig(format='%(asctime)s - %(levelname)s - %(message)s', level=logging.INFO)
+logging.basicConfig(
+    format="%(asctime)s - %(levelname)s - %(message)s",
+    level=logging.INFO
+)
 logger = logging.getLogger(__name__)
 
-bot = TeleBot(BOT_TOKEN, threaded=True)
+bot = telebot.TeleBot(BOT_TOKEN, threaded=True)
 
 DEFAULT_DATA = {
-    "welcome_contents": [],
     "users": [],
-    "stats": {"approved": 0, "channels": {}},
-    "pinned_content": None,
-    "join_enabled": True,
-    "premium_emoji_map": {}
+    "req_users": [],
+    "welcome_contents": [], # List of dicts: {"type": "text/photo/video/doc", "content": "...", "caption": "...", "buttons": []}
+    "premium_emoji_map": {},
 }
 
-FE0F = "️"
+def load_data() -> dict:
+    if os.path.exists(DATA_FILE):
+        try:
+            with open(DATA_FILE, "r", encoding="utf-8") as f:
+                d = json.load(f)
+                # migrate old join_message to welcome_contents if exists
+                if "join_message" in d and not d.get("welcome_contents"):
+                    jm = d.pop("join_message")
+                    if isinstance(jm, dict) and jm.get("content"):
+                        d["welcome_contents"] = [jm]
+                    elif isinstance(jm, str) and jm:
+                        d["welcome_contents"] = [{"type": "text", "content": jm, "caption": "", "buttons": []}]
+                
+                for k, v in DEFAULT_DATA.items():
+                    if k not in d:
+                        d[k] = v
+                return d
+        except Exception as e:
+            logger.error(f"load_data: {e}")
+    return {k: (v.copy() if isinstance(v, (dict, list)) else v) for k, v in DEFAULT_DATA.items()}
 
-
-def _norm_emoji(glyph):
-    # phone keyboard ka emoji FE0F ke saath ya bina aa sakta hai - dono ko ek hi key banate hain
-    return glyph.replace(FE0F, "")
-
-
-def normalize_emoji_map(raw):
-    """{emoji: [id, ...]} ko saaf karta hai (FE0F hatata hai, IDs str banata hai, duplicates hatata hai)."""
-    out = {}
-    if isinstance(raw, dict):
-        for glyph, ids in raw.items():
-            key = _norm_emoji(str(glyph))
-            if not key:
-                continue
-            for i in (ids if isinstance(ids, list) else [ids]):
-                i = str(i)
-                if i not in out.setdefault(key, []):
-                    out[key].append(i)
-    return out
-
-
-def load_data():
+def save_data():
     try:
-        if os.path.exists(DATA_FILE):
-            with open(DATA_FILE, 'r') as f:
-                loaded = json.load(f)
-                for key in DEFAULT_DATA:
-                    if key not in loaded: 
-                        loaded[key] = DEFAULT_DATA[key]
-                loaded["premium_emoji_map"] = normalize_emoji_map(loaded.get("premium_emoji_map"))
-                return loaded
-    except Exception as e: 
-        logger.error(f"Load: {e}")
-    return DEFAULT_DATA.copy()
-
-def save_data(d):
-    def conv(obj):
-        if isinstance(obj, MessageEntity): 
-            return {"type": obj.type, "offset": obj.offset, "length": obj.length, "custom_emoji_id": obj.custom_emoji_id}
-        if isinstance(obj, dict): 
-            return {k: conv(v) for k, v in obj.items()}
-        if isinstance(obj, list): 
-            return [conv(i) for i in obj]
-        return obj
-    with open(DATA_FILE, 'w') as f: 
-        json.dump(conv(d), f, indent=4)
+        with open(DATA_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+    except Exception as e:
+        logger.error(f"save_data: {e}")
 
 data = load_data()
-for key in DEFAULT_DATA:
-    if key not in data: 
-        data[key] = DEFAULT_DATA[key]
-save_data(data)
+states: dict[int, dict] = {}
+notified_users = set()
 
-user_states = {}
-
-def is_admin(uid): 
+def is_admin(uid: int) -> bool:
     return uid in ADMIN_IDS
 
-def _u16(s):
-    return len(s.encode("utf-16-le")) // 2
+def add_user(uid: int):
+    if uid not in data["users"]:
+        data["users"].append(uid)
+        save_data()
 
+def add_req_user(uid: int):
+    if uid not in data["req_users"]:
+        data["req_users"].append(uid)
+    add_user(uid)
+    save_data()
 
-def entities_to_dicts(entities):
-    """Telegram ki MessageEntity list -> json me save hone layak dicts (premium emoji ID, bold, link sab exact)."""
-    out = []
-    for ent in entities or []:
-        try:
-            d = ent.to_dict()
-        except Exception:
+# ═════════════════════════════════════════════
+# EMOJI CONVERTER
+# ═════════════════════════════════════════════
+def convert_premium_emojis(text: str):
+    if not text:
+        return text, []
+    emoji_map = data.get("premium_emoji_map", {})
+    if not emoji_map:
+        return text, []
+    
+    entities = []
+    for plan_emoji, emoji_ids in emoji_map.items():
+        start = 0
+        while True:
+            pos = text.find(plan_emoji, start)
+            if pos == -1:
+                break
+            utf16_offset = len(text[:pos].encode('utf-16-le')) // 2
+            utf16_length = len(plan_emoji.encode('utf-16-le')) // 2
+            selected_id = emoji_ids[0]  # Stable choice: same plain-text emoji always maps to the first learned ID
+            entities.append(MessageEntity(
+                type="custom_emoji",
+                offset=utf16_offset,
+                length=utf16_length,
+                custom_emoji_id=selected_id
+            ))
+            start = pos + len(plan_emoji)
+    entities.sort(key=lambda x: x.offset)
+    return text, entities
+
+# ═════════════════════════════════════════════
+# BUTTONS PARSER
+# ═════════════════════════════════════════════
+def parse_buttons(text: str) -> list:
+    """Parse button lines: Text | URL/color/row:N (or URL/row:N/color)."""
+    btns = []
+    if not text:
+        return btns
+
+    color_map = {
+        "blue": "primary", "primary": "primary",
+        "green": "success", "success": "success",
+        "red": "danger", "danger": "danger",
+    }
+
+    for line in text.strip().splitlines():
+        if "|" not in line:
             continue
-        if d.get("custom_emoji_id") is not None:
-            d["custom_emoji_id"] = str(d["custom_emoji_id"])
-        out.append(d)
-    return out
 
+        label, value = line.split("|", 1)
+        label = label.strip()
+        value = value.strip()
+        if not label or not value:
+            continue
 
-def to_tg_entities(dicts):
-    return [types.MessageEntity.de_json(dict(d)) for d in dicts]
+        color = None
+        row = None  # None = user ne row nahi diya -> button apni alag line me aayega
 
-
-_emoji_cache = {"keys": None, "rx": None}
-
-
-def _emoji_regex():
-    emap = data.get("premium_emoji_map") or {}
-    keys = tuple(sorted(k for k, ids in emap.items() if k and ids))
-    if _emoji_cache["keys"] != keys:
-        rx = None
-        if keys:
-            alts = "|".join("".join(re.escape(c) + FE0F + "?" for c in k)
-                            for k in sorted(keys, key=len, reverse=True))
-            # ZWJ / skin-tone se judi badi sequence (jaise 🏳️‍🌈, 👍🏽) ka sirf ek hissa match na ho
-            # (FE0F? ke saath: regex backtrack karke FE0F chhod kar tukda match na kar sake)
-            rx = re.compile(r"(?<!‍)(?:" + alts + r")(?!️?[‍\U0001F3FB-\U0001F3FF])")
-        _emoji_cache["keys"], _emoji_cache["rx"] = keys, rx
-    return _emoji_cache["rx"]
-
-
-def finalize_entities(text, entities=None):
-    """Exact entities me wo learned emoji bhi jodta hai jo plain likhe gaye hain.
-    Jahan admin ka exact premium emoji pehle se hai wahan learned wala nahi lagta."""
-    ents = [dict(e) for e in (entities or [])]
-    rx = _emoji_regex() if text else None
-    if rx:
-        emap = data.get("premium_emoji_map", {})
-        taken = [(e["offset"], e["offset"] + e["length"]) for e in ents if e.get("type") == "custom_emoji"]
-        pos16 = last = 0
-        for m in rx.finditer(text):
-            pos16 += _u16(text[last:m.start()])
-            last = m.start()
-            length = _u16(m.group(0))
-            if any(pos16 < te and ts < pos16 + length for ts, te in taken):
+        # Row aur color kisi bhi order me ho sakte hain:
+        #   url/blue/row:1   ya   url/row:1/blue
+        # Pehle code sirf "row" ko end se hatata tha, isliye "/row:1/blue" likhne par
+        # row ignore ho jata tha aur URL me "/row:1" chipak jata tha.
+        while True:
+            row_match = re.search(r"/row:(\d+)\s*$", value, flags=re.IGNORECASE)
+            if row_match and row is None:
+                row = max(0, int(row_match.group(1)))
+                value = value[:row_match.start()].rstrip()
                 continue
-            ids = emap.get(_norm_emoji(m.group(0)))
-            if ids:
-                ents.append({"type": "custom_emoji", "offset": pos16, "length": length,
-                             "custom_emoji_id": str(ids[0])})
-    ents.sort(key=lambda e: (e["offset"], -e["length"]))
-    return ents
 
+            color_match = re.search(
+                r"/(?:color:)?(blue|green|red|primary|success|danger)\s*$",
+                value,
+                flags=re.IGNORECASE,
+            )
+            if color_match and color is None:
+                color = color_map[color_match.group(1).lower()]
+                value = value[:color_match.start()].rstrip()
+                continue
 
-def apply_edits(text, entities, edits):
-    """edits = [(start, end, new_text)] (python string index, overlap nahi). Text badalta hai aur
-    saari entities ke UTF-16 offset/length sahi shift karta hai. (new_text, entities, remap) lautata hai."""
-    edits = sorted(edits, key=lambda e: (e[0], e[1]))
-    out, last, spans = [], 0, []
-    for st, en, new in edits:
-        out.append(text[last:st])
-        out.append(new)
-        last = en
-        spans.append((_u16(text[:st]), _u16(text[:en]), _u16(new)))
-    out.append(text[last:])
+            break
 
-    def remap(p, is_end):
-        delta = 0
-        for rs, re_, nl in spans:
-            if rs == re_:                      # sirf insert
-                if p > rs or (p == rs and not is_end):
-                    delta += nl
-            elif p >= re_:
-                delta += nl - (re_ - rs)
-            elif p > rs:                       # replace hue hisse ke andar
-                return rs + delta + (nl if is_end else 0)
-        return p + delta
-
-    new_ents = []
-    for ent in entities:
-        a, b = ent["offset"], ent["offset"] + ent["length"]
-        na, nb = remap(a, False), remap(b, True)
-        if nb > na:
-            d = dict(ent)
-            d["offset"], d["length"] = na, nb - na
-            new_ents.append(d)
-    return "".join(out), new_ents, remap
-
-
-def render_text(text, entities, user_name, channel_name, header=""):
-    """{name}, {channel} bharta hai, "text" ko blockquote banata hai (quote ke " hat jaate hain),
-    header jodta hai - aur premium emoji/bold/link ki entities ko saath saath sahi shift karta hai."""
-    text = text or ""
-    name = user_name or "User"
-    chan = channel_name or "Channel"
-    edits, quotes = [], []
-    if header:
-        edits.append((0, 0, header))
-    for m in re.finditer(r"\{name\}|\{channel\}", text):
-        edits.append((m.start(), m.end(), name if m.group(0) == "{name}" else chan))
-    for m in re.finditer(r'"([^"]+)"', text):
-        edits.append((m.start(), m.start() + 1, ""))
-        edits.append((m.end() - 1, m.end(), ""))
-        quotes.append((m.start() + 1, m.end() - 1))
-    new_text, ents, remap = apply_edits(text, [dict(e) for e in (entities or [])], edits)
-    for qs, qe in quotes:
-        a, b = remap(_u16(text[:qs]), False), remap(_u16(text[:qe]), True)
-        if b > a:
-            ents.append({"type": "blockquote", "offset": a, "length": b - a})
-    return new_text, ents
-
-
-def extract_button_icon(text):
-    """Button text me learned premium emoji ho to use button ka icon bana deta hai."""
-    rx = _emoji_regex()
-    if rx:
-        m = rx.search(text)
-        if m:
-            ids = data.get("premium_emoji_map", {}).get(_norm_emoji(m.group(0)))
-            clean = (text[:m.start()] + text[m.end():]).strip()
-            if ids and clean:
-                return clean, str(ids[0])
-    return text, None
-
-
-def button_label_and_icon(message, li, label_raw):
-    """Button line ka label + icon. Line me admin ne premium emoji seedha bheja ho to uski exact ID,
-    warna learned map se. li = message ki line number (0 = content number wali line)."""
-    raw = message.text or ""
-    lead16 = _u16(raw[:len(raw) - len(raw.lstrip())])
-    stripped_lines = raw.strip().split('\n')
-    ls = sum(_u16(l) + 1 for l in stripped_lines[:li])
-    label_end = ls + _u16(label_raw)
-    for ent in message.entities or []:
-        if ent.type != "custom_emoji":
+        url = value.strip()
+        content_no = None
+        if re.fullmatch(r"\d+", url):
+            # URL ki jagah number (jaise 1) = "content #1 bhejo" wala button
+            content_no = int(url)
+            if content_no < 1:
+                continue
+        elif not url.startswith(("http://", "https://", "tg://")):
             continue
-        st = ent.offset - lead16
-        if ls <= st and st + ent.length <= label_end:
-            b = label_raw.encode("utf-16-le")
-            rel = (st - ls) * 2
-            clean = (b[:rel] + b[rel + ent.length * 2:]).decode("utf-16-le", "ignore").strip()
-            if clean:
-                return clean, str(ent.custom_emoji_id)
-            break  # label sirf emoji tha
-    return extract_button_icon(label_raw.strip())
 
+        # Premium custom emoji can be used as the button icon when placed
+        # at the beginning of the label. Telegram displays it before the text.
+        icon_custom_emoji_id = None
+        emoji_map = data.get("premium_emoji_map", {})
+        for premium_emoji, emoji_ids in emoji_map.items():
+            if premium_emoji and label.startswith(premium_emoji) and emoji_ids:
+                icon_custom_emoji_id = str(emoji_ids[0])  # Keep button icon mapping stable for duplicate plain-text emojis
+                label = label[len(premium_emoji):].lstrip()
+                break
 
-def capture_caption(message, cap):
-    """Admin ne caption likha hai to uski exact entities save hoti hain; default caption par khaali (learned map send ke waqt lagta hai)."""
-    if message.caption:
-        return message.caption, entities_to_dicts(message.caption_entities)
-    return cap, []
+        btns.append({
+            "text": label,
+            "url": url if content_no is None else None,
+            "content_no": content_no,
+            "color": color,
+            "row": row,
+            "icon_custom_emoji_id": icon_custom_emoji_id
+        })
+        if len(btns) >= 10:
+            break
 
-def colored_btn(text, url=None, callback=None, color="primary", icon_emoji_id=None):
-    if url:
-        return types.InlineKeyboardButton(text, url=url, style=color, icon_custom_emoji_id=icon_emoji_id)
-    return types.InlineKeyboardButton(text, callback_data=callback, style=color, icon_custom_emoji_id=icon_emoji_id)
+    # Jin buttons me row nahi di gayi, unhe alag-alag line (row) me daalo.
+    # Same row number likhoge to wo buttons side-by-side aayenge.
+    next_row = max([b["row"] for b in btns if b["row"] is not None], default=-1) + 1
+    for b in btns:
+        if b["row"] is None:
+            b["row"] = next_row
+            next_row += 1
 
-def build_keyboard_with_rows(buttons_list, icons=True):
-    mrk = types.InlineKeyboardMarkup(row_width=2)
-    buttons_by_row = {}
-    for b in buttons_list:
-        row = b.get("row", 0)
-        if row not in buttons_by_row:
-            buttons_by_row[row] = []
-        icon_id = b.get("icon_emoji_id", None) if icons else None
-        buttons_by_row[row].append(colored_btn(b['text'], url=b["url"], color=b.get("color", "primary"), icon_emoji_id=icon_id))
-    for row_num in sorted(buttons_by_row.keys()):
-        row_buttons = buttons_by_row[row_num]
-        if len(row_buttons) == 1:
-            mrk.add(row_buttons[0])
+    return btns
+
+def build_raw_keyboard(btns: list) -> dict | None:
+    if not btns:
+        return None
+    rows = {}
+    for b in btns:
+        r = b.get("row", 0)
+        rows.setdefault(r, [])
+        if b.get("content_no"):
+            # Content button: dabane par wo content user ko bot me bheja jayega
+            item = {"text": b["text"], "callback_data": f"sendc_{int(b['content_no'])}"}
         else:
-            mrk.add(*row_buttons)
-    return mrk
+            item = {"text": b["text"], "url": b["url"]}
+        if b.get("color"):
+            item["style"] = b["color"]
+        if b.get("icon_custom_emoji_id"):
+            item["icon_custom_emoji_id"] = str(b["icon_custom_emoji_id"])
+        rows[r].append(item)
+    keyboard = [rows[k] for k in sorted(rows.keys())]
+    return {"inline_keyboard": keyboard}
 
-def _strip_tags(text):
-    return html.unescape(re.sub(r'<[^>]+>', '', text or ""))
-
-
-def send(chat_id, text, reply_markup=None, **kwargs):
-    """ADMIN / system messages: HTML mode, normal emoji. (Premium emoji sirf users ko jaane wale content me lagte hain.)"""
+# ═════════════════════════════════════════════
+# TELEGRAM INLINE KEYBOARD HELPER
+# ═════════════════════════════════════════════
+def apply_raw_keyboard(chat_id: int, message_id: int, raw_kb: dict) -> bool:
+    """Attach a styled inline keyboard and report Telegram API errors."""
     try:
-        return bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=reply_markup, **kwargs)
-    except ApiTelegramException as e:
-        if "can't parse entities" not in str(e):
-            raise
-        logger.warning(f"HTML parse fail, plain text bhej raha hoon: {e}")
-        return bot.send_message(chat_id, _strip_tags(text), reply_markup=reply_markup, **kwargs)
-
-
-def send_html(chat_id, text, reply_markup=None):
-    return send(chat_id, text, reply_markup=reply_markup, disable_web_page_preview=True)
-
-
-def _with_fallback(call, ents, buttons):
-    """call(entities, icons). Premium emoji / button icon ki wajah se 400 aaye (jaise owner ka Premium khatam)
-    to wahi message plain emoji ke saath dobara bhejta hai, taaki user ko message mile hi."""
-    try:
-        return call(ents, True)
-    except ApiTelegramException as e:
-        has_premium = (any(x.get("type") == "custom_emoji" for x in ents)
-                       or any(b.get("icon_emoji_id") for b in (buttons or [])))
-        if e.error_code != 400 or not has_premium:
-            raise
-        logger.warning(f"Premium emoji ke saath send fail ({e}) - plain emoji se dobara bhej raha hoon")
-        return call([x for x in ents if x.get("type") != "custom_emoji"], False)
-
-
-def send_premium(chat_id, text, entities=None, buttons=None):
-    """USER-FACING text: exact entities + learned premium emoji, parse_mode nahi (isliye <, & safe)."""
-    ents = finalize_entities(text, entities)
-
-    def call(ents_, icons):
-        kw = {"disable_web_page_preview": True}
-        if ents_:
-            kw["entities"] = to_tg_entities(ents_)
-        if buttons:
-            kw["reply_markup"] = build_keyboard_with_rows(buttons, icons=icons)
-        return bot.send_message(chat_id, text, **kw)
-
-    return _with_fallback(call, ents, buttons)
-
-
-def send_media_with_caption(func, chat_id, file_id, caption="", entities=None, buttons=None, **kwargs):
-    if 'filename' in kwargs:
-        kwargs['visible_file_name'] = kwargs.pop('filename')
-    ents = finalize_entities(caption, entities) if caption else []
-
-    def call(ents_, icons):
-        if hasattr(file_id, "seek"):
-            file_id.seek(0)
-        kw = dict(kwargs)
-        if caption:
-            kw["caption"] = caption
-            if ents_:
-                kw["caption_entities"] = to_tg_entities(ents_)
-        if buttons:
-            kw["reply_markup"] = build_keyboard_with_rows(buttons, icons=icons)
-        return func(chat_id, file_id, **kw)
-
-    return _with_fallback(call, ents, buttons)
-
-
-def send_text_item(chat_id, item, user_name="User", channel_name="Channel", header=""):
-    txt, ents = render_text(item.get("content", ""), item.get("entities"), user_name, channel_name, header)
-    send_premium(chat_id, txt, ents, buttons=item.get("buttons"))
-
-
-def send_media_item(chat_id, item, user_name="User", channel_name="Channel"):
-    """False = purane local-file item ki file nahi mili."""
-    cap, cap_ents = render_text(item.get("caption", ""), item.get("caption_entities"), user_name, channel_name)
-    buttons = item.get("buttons") or None
-    if item.get("is_file_id", False):
-        file_source, opened = item.get("content"), False
-    else:
-        file_path = item.get("content", "")
-        if not os.path.exists(file_path):
-            return False
-        file_source, opened = open(file_path, 'rb'), True
-    try:
-        if item["type"] == "video":
-            send_media_with_caption(bot.send_video, chat_id, file_source, cap, cap_ents, buttons, supports_streaming=True)
-        elif item["type"] == "photo":
-            send_media_with_caption(bot.send_photo, chat_id, file_source, cap, cap_ents, buttons)
-        elif item["type"] == "document":
-            send_media_with_caption(bot.send_document, chat_id, file_source, cap, cap_ents, buttons, visible_file_name=item.get("filename", "file"))
-        elif item["type"] == "voice":
-            send_media_with_caption(bot.send_voice, chat_id, file_source, cap, cap_ents)
-        elif item["type"] == "audio":
-            send_media_with_caption(bot.send_audio, chat_id, file_source, cap, cap_ents)
-    finally:
-        if opened:
-            file_source.close()
-    return True
-
-
-def send_pinned_content(chat_id, user_name="User", channel_name="Channel"):
-    pinned_idx = data.get("pinned_content")
-    if pinned_idx is not None:
-        contents = data.get("welcome_contents", [])
-        if 0 <= pinned_idx < len(contents):
-            item = contents[pinned_idx]
-            try:
-                if item["type"] == "text":
-                    send_text_item(chat_id, item, user_name, channel_name, header="📌 PINNED\n━━━━━━━━━━━━━\n")
-                    return True
-                elif item["type"] in ["video", "photo", "document", "voice", "audio"]:
-                    return send_media_item(chat_id, item, user_name, channel_name)
-            except Exception as e:
-                logger.error(f"Pin: {e}")
+        response = requests.post(
+            f"{API_URL}/editMessageReplyMarkup",
+            json={"chat_id": chat_id, "message_id": message_id, "reply_markup": raw_kb},
+            timeout=20,
+        )
+        result = response.json()
+        if response.ok and result.get("ok"):
+            return True
+        logger.warning(
+            "editMessageReplyMarkup failed (%s): %s",
+            response.status_code,
+            result.get("description", response.text[:500]),
+        )
+    except Exception as e:
+        logger.warning("apply_raw_keyboard %s: %s", chat_id, e)
     return False
 
-
-def send_welcome_contents(chat_id, user_name="User", channel_name="Channel"):
-    pin_sent = send_pinned_content(chat_id, user_name, channel_name)
-    contents = data.get("welcome_contents", [])
-    sent = False
-    if contents:
-        for item in contents:
-            try:
-                if item["type"] == "text":
-                    if not pin_sent:
-                        send_text_item(chat_id, item, user_name, channel_name)
-                    sent = True
-                elif item["type"] in ["video", "photo", "document", "voice", "audio"]:
-                    if send_media_item(chat_id, item, user_name, channel_name):
-                        sent = True
-            except Exception as e:
-                logger.error(f"Welcome: {e}")
-    return sent or pin_sent
-
-# 🌐 JOIN HANDLER (FIXED)
-@bot.chat_join_request_handler()
-def handle_join(update: types.ChatJoinRequest):
-    user = update.from_user
-    chat = update.chat
-    uid, name, chat_id, channel = user.id, user.first_name, chat.id, chat.title
-    ckey = str(chat_id)
-    
-    if "channels" not in data["stats"]: 
-        data["stats"]["channels"] = {}
-    if ckey not in data["stats"]["channels"]: 
-        data["stats"]["channels"][ckey] = {"name": channel, "approved": 0}
-    
-    try:
-        if data.get("join_enabled", True):
-            bot.approve_chat_join_request(chat_id, uid)
-            data["stats"]["approved"] += 1
-            data["stats"]["channels"][ckey]["approved"] += 1
-        
-        if uid not in data["users"]: 
-            data["users"].append(uid)
-        save_data(data)
-        
-        send_premium(uid, f"HELLO {name} 🌹")
-        
-        sent = send_welcome_contents(uid, name, channel)
-        if not sent: 
-            send(uid, f"")
-    except Exception as e:
-        logger.error(f"Join: {e}")
-
-# ⚙️ COMMANDS
-@bot.message_handler(commands=['start'])
-def start(message: types.Message):
-    user = message.from_user
-    if user.id not in data["users"]: 
-        data["users"].append(user.id)
-        save_data(data)
-    
-    if is_admin(user.id):
-        join_status = "🟢 ON" if data.get("join_enabled", True) else "🔴 OFF"
-        text = f"""╔══════════════════════╗\n║  🏆 <b>ALL-IN-ONE BOT</b>  ║\n╚══════════════════════╝\n👑 <b>Admin:</b> {user.first_name}\n📋 /welcome | /stats | /pin | /help\n\n📥 <b>Join Accept:</b> {join_status}\n\n<i>💡 Admin = Normal | Forward = Forward Tag</i>\n<i>💎 Learned Premium Emojis: {len(data.get('premium_emoji_map', {}))}</i>"""
-        markup = types.InlineKeyboardMarkup(row_width=2)
-        markup.add(
-            colored_btn("START ✅", callback="join_on", color="success"),
-            colored_btn("OFF 🔴", callback="join_off", color="danger")
-        )
-        markup.add(colored_btn("Welcome", callback="welcome_menu", color="primary"), colored_btn("Stats", callback="stats", color="success"))
-        markup.add(colored_btn("Learn Emoji", callback="learn_emoji", color="primary"), colored_btn("Clear Emojis", callback="clear_emoji", color="danger"))
-        send_html(message.chat.id, text, reply_markup=markup)
-    else:
-        send_premium(message.chat.id, f"HELLO {user.first_name} 🌹")
-        
-        sent = send_welcome_contents(message.chat.id, user.first_name, "Channel")
-        if not sent: 
-            send(message.chat.id, "")
-
-@bot.message_handler(commands=['pin'])
-def pin_cmd(message: types.Message):
-    if not is_admin(message.from_user.id): 
-        send(message.chat.id, "❌ Admin only!")
-        return
-    contents = data.get("welcome_contents", [])
-    if not contents: 
-        send(message.chat.id, "⚠️ Pehle /welcome से content add karo!")
-        return
-    t = "📌 <b>PIN CONTENT</b>\n\n"
-    for i, item in enumerate(contents, 1):
-        prev = item.get("content", item.get("filename", ""))[:30] if item["type"] == "text" else item.get("filename", item["type"].upper())
-        t += f"  {i}. {'📝' if item['type']=='text' else '📁'} {prev}\n"
-    t += "\n✏️ Number (0=unpin):"
-    user_states[message.from_user.id] = "pin_select"
-    send_html(message.chat.id, t)
-
-@bot.message_handler(commands=['unpin'])
-def unpin_cmd(message: types.Message):
-    if not is_admin(message.from_user.id): 
-        send(message.chat.id, "❌ Admin only!")
-        return
-    data["pinned_content"] = None
-    save_data(data)
-    send(message.chat.id, "✅ Pin removed!")
-
-@bot.message_handler(commands=['welcome'])
-def welcome_cmd(message: types.Message):
-    if not is_admin(message.from_user.id): 
-        send(message.chat.id, "❌ Admin only!")
-        return
-    contents = data.get("welcome_contents", [])
-    pinned = data.get("pinned_content")
-    text = f"🎨 <b>WELCOME BUILDER</b>\n\n📝 Contents: {len(contents)}\n"
-    if pinned is not None: 
-        text += f"📌 <b>PINNED:</b> #{pinned+1}\n"
-    text += "\n"
-    if contents:
-        text += "<b>Current:</b>\n"
-        for i, item in enumerate(contents, 1):
-            t = item["type"]
-            prev = item["content"][:30] if t == "text" else item.get("filename", t.upper())
-            text += f"  {i}. {'📝' if t=='text' else '📁'} {prev} [{len(item.get('buttons',[]))}🔘] {'📌' if pinned==i-1 else ''}\n"
-    markup = types.InlineKeyboardMarkup(row_width=2)
-    markup.add(colored_btn("Add Text", callback="add_text", color="primary"), colored_btn("Add File", callback="add_file", color="success"))
-    markup.add(colored_btn("Add Button", callback="btn_add", color="danger"), colored_btn("Pin Content", callback="pin_menu", color="primary"))
-    markup.add(colored_btn("Edit", callback="edit_menu", color="danger"), colored_btn("Delete", callback="delete_menu", color="danger"))
-    markup.add(colored_btn("Preview", callback="preview", color="success"), colored_btn("Clear All", callback="clear", color="danger"))
-    send_html(message.chat.id, text, reply_markup=markup)
-
-@bot.message_handler(commands=['stats'])
-def stats_cmd(message: types.Message):
-    ch = data.get("stats", {}).get("channels", {})
-    pinned = data.get("pinned_content")
-    join_status = "🟢 ON" if data.get("join_enabled", True) else "🔴 OFF"
-    text = f"📊 <b>STATS</b>\n\n✅ Approved: {data['stats']['approved']}\n📢 Channels: {len(ch)}\n📝 Contents: {len(data.get('welcome_contents',[]))}\n👥 Users: {len(data.get('users',[]))}\n💎 Emojis: {len(data.get('premium_emoji_map', {}))}\n📥 Join: {join_status}"
-    if pinned is not None: 
-        text += f"\n📌 Pinned: #{pinned+1}"
-    send_html(message.chat.id, text)
-
-@bot.message_handler(commands=['help'])
-def help_cmd(message: types.Message):
-    text = "📋 <b>COMMANDS ✅</b>\n\n/welcome | /stats | /pin | /unpin | /help\n\n📥 <b>START/OFF Buttons</b> se join on/off karo!\n🧠 <b>Learn Emoji</b> button se premium emoji sikhao\n\n💡 <b>Button Format:</b>\n<code>Text ✅ | URL/color/row:1</code>"
-    send_html(message.chat.id, text)
-
-# 🎛️ CALLBACKS
-@bot.callback_query_handler(func=lambda call: True)
-def handle_callbacks(call: types.CallbackQuery):
-    uid = call.from_user.id
-    if not is_admin(uid): 
-        bot.answer_callback_query(call.id, "❌ Admin only!", show_alert=True)
-        return
-    cmd = call.data
-    contents = data.get("welcome_contents", [])
-    bot.answer_callback_query(call.id)
-    
-    if cmd == "join_on":
-        data["join_enabled"] = True
-        save_data(data)
-        send(call.message.chat.id, "🟢 <b>Join Accept ON!</b>")
-        return
-    elif cmd == "join_off":
-        data["join_enabled"] = False
-        save_data(data)
-        send(call.message.chat.id, "🔴 <b>Join Accept OFF!</b>")
-        return
-    
-    if cmd == "welcome_menu": 
-        welcome_cmd(call.message)
-    elif cmd == "stats": 
-        stats_cmd(call.message)
-    elif cmd == "pin_menu":
-        if not contents: 
-            send(call.message.chat.id, "⚠️ Pehle content add!")
-            return
-        t = "📌 <b>PIN CONTENT</b>\n\n"
-        for i, item in enumerate(contents, 1):
-            prev = item.get("content", item.get("filename", ""))[:30] if item["type"] == "text" else item.get("filename", item["type"].upper())
-            t += f"{i}. {'📝' if item['type']=='text' else '📁'} {prev}\n"
-        t += "\nNumber (0=unpin):"
-        user_states[uid] = "pin_select"
-        send_html(call.message.chat.id, t)
-    elif cmd == "add_text": 
-        user_states[uid] = "adding_text"
-        send_html(call.message.chat.id, "📝 Welcome text ✅\n\nUse {name} | {channel} | \"text\" for quotes\n\n/cancel")
-    elif cmd == "add_file": 
-        user_states[uid] = "adding_file"
-        send_html(call.message.chat.id, "📁 File bhejo 📁\n\nCaption me premium emoji seedha daalo (exact save honge). Plain emoji tabhi premium banenge jab 🧠 Learn Emoji se sikhaye ho.\n\n/cancel")
-    elif cmd == "btn_add":
-        if not contents: 
-            send(call.message.chat.id, "⚠️ Pehle text add!")
-            return
-        user_states[uid] = "adding_button"
-        t = "🔘 <b>ADD BUTTONS</b>\n\nKis content ke niche?\n\n"
-        for i, item in enumerate(contents, 1):
-            prev = item.get("content", item.get("filename", ""))[:30] if item["type"] == "text" else item.get("filename", item["type"].upper())
-            t += f"<b>Content {i}:</b> {'📝' if item['type']=='text' else '📁'} {prev}\n"
-        t += "\n<b>Format:</b>\n<code>Content Number\nButton1 ✅ | URL/blue/row:1\nButton2 🚀 | URL/green/row:1</code>\n\n/cancel"
-        send_html(call.message.chat.id, t)
-    elif cmd == "edit_menu":
-        if not contents: 
-            send(call.message.chat.id, "⚠️ No content!")
-            return
-        t = "✏️ <b>SELECT ✅</b>\n\n"
-        for i, item in enumerate(contents, 1): 
-            t += f"{i}. {'📝' if item['type']=='text' else '📁'} {item.get('content',item.get('filename',''))[:30]}\n"
-        t += "\nNumber:"
-        user_states[uid] = "edit_select"
-        send_html(call.message.chat.id, t)
-    elif cmd == "delete_menu":
-        if not contents: 
-            send(call.message.chat.id, "⚠️ No content!")
-            return
-        t = "🗑️ <b>SELECT</b>\n\n"
-        for i, item in enumerate(contents, 1): 
-            t += f"{i}. {'📝' if item['type']=='text' else '📁'} {item.get('content',item.get('filename',''))[:30]}\n"
-        t += "\nNumber (0=cancel):"
-        user_states[uid] = "delete_select"
-        send_html(call.message.chat.id, t)
-    elif cmd == "preview":
-        if not contents: 
-            send(call.message.chat.id, "👁️ <b>PREVIEW</b>\n\n")
-            return
-        t = "👁️ <b>PREVIEW</b>\n\n"
-        for i, item in enumerate(contents, 1): 
-            t += f"{i}. {'📝' if item['type']=='text' else '📁'} {item.get('content',item.get('filename',''))[:50]}\n"
-        send_html(call.message.chat.id, t)
-    elif cmd == "clear": 
-        data["welcome_contents"] = []
-        data["pinned_content"] = None
-        save_data(data)
-        send(call.message.chat.id, "✅ Cleared!")
-    elif cmd == "learn_emoji":
-        user_states[uid] = "learn_emoji"
-        send_html(call.message.chat.id, "🧠 <b>LEARN EMOJI</b>\n\nPremium emoji wala message bhejo (text ya caption). Bot unki ID yaad rakh lega.\nPlain emoji likhne par wahi premium ban jayega.\n\n/cancel")
-    elif cmd == "clear_emoji":
-        data["premium_emoji_map"] = {}
-        save_data(data)
-        send(call.message.chat.id, "✅ Saare learned emojis clear ho gaye!")
-
-# 📥 FILE UPLOAD (BYPASSING 20MB LIMIT USING FILE_ID)
-@bot.message_handler(content_types=['video', 'photo', 'document', 'voice', 'audio'], func=lambda m: is_admin(m.from_user.id) and user_states.get(m.from_user.id) == "adding_file")
-def handle_file_upload(message: types.Message):
-    uid = message.from_user.id
-    saved = False
-    new_item = {"type": "", "content": "", "buttons": []}
-    admin_caption = message.caption
-    
-    try:
-        if message.video:
-            cap = admin_caption if admin_caption else DEFAULT_CAPTIONS["video"]
-            clean_cap, cap_entities = capture_caption(message, cap)
-            new_item = {"type": "video", "content": message.video.file_id, "is_file_id": True, "caption": clean_cap, "caption_entities": cap_entities, "buttons": []}
-            saved = True
-        elif message.photo:
-            cap = admin_caption if admin_caption else DEFAULT_CAPTIONS["photo"]
-            clean_cap, cap_entities = capture_caption(message, cap)
-            new_item = {"type": "photo", "content": message.photo[-1].file_id, "is_file_id": True, "caption": clean_cap, "caption_entities": cap_entities, "buttons": []}
-            saved = True
-        elif message.document:
-            cap = admin_caption if admin_caption else DEFAULT_CAPTIONS["document"]
-            clean_cap, cap_entities = capture_caption(message, cap)
-            new_item = {"type": "document", "content": message.document.file_id, "is_file_id": True, "filename": message.document.file_name or "file", "caption": clean_cap, "caption_entities": cap_entities, "buttons": []}
-            saved = True
-        elif message.voice:
-            cap = admin_caption if admin_caption else DEFAULT_CAPTIONS["voice"]
-            clean_cap, cap_entities = capture_caption(message, cap)
-            new_item = {"type": "voice", "content": message.voice.file_id, "is_file_id": True, "caption": clean_cap, "caption_entities": cap_entities, "buttons": []}
-            saved = True
-        elif message.audio:
-            cap = admin_caption if admin_caption else DEFAULT_CAPTIONS["audio"]
-            clean_cap, cap_entities = capture_caption(message, cap)
-            new_item = {"type": "audio", "content": message.audio.file_id, "is_file_id": True, "caption": clean_cap, "caption_entities": cap_entities, "buttons": []}
-            saved = True
-    except Exception as e: 
-        logger.error(f"File: {e}")
-        
-    if saved: 
-        data["welcome_contents"].append(new_item)
-        save_data(data)
-        user_states.pop(uid, None)
-        send(message.chat.id, "✅ File saved instantly via file_id (No size limit)! /welcome")
-    else: 
-        user_states.pop(uid, None)
-        send(message.chat.id, "❌ Failed!")
-
-# 🧠 LEARN EMOJI
-def learn_emojis_from(text, entities):
-    learned = new = 0
-    raw = (text or "").encode("utf-16-le")
-    emap = data.setdefault("premium_emoji_map", {})
+# ═════════════════════════════════════════════
+# SEND HELPERS
+# ═════════════════════════════════════════════
+def entities_to_api(entities):
+    """Convert Telegram entities to Bot API JSON, retaining each original custom emoji ID."""
+    converted = []
     for ent in entities or []:
-        if ent.type != "custom_emoji" or not ent.custom_emoji_id:
-            continue
-        glyph = raw[ent.offset * 2:(ent.offset + ent.length) * 2].decode("utf-16-le", errors="ignore")
-        key = _norm_emoji(glyph)
-        if not key:
-            continue
-        ids = emap.setdefault(key, [])
-        cid = str(ent.custom_emoji_id)
-        if cid not in ids:
-            ids.append(cid)
-            new += 1
-        learned += 1
-    return learned, new
+        item = {"type": ent.type, "offset": ent.offset, "length": ent.length}
+        for field in ("url", "language", "custom_emoji_id"):
+            value = getattr(ent, field, None)
+            if value is not None:
+                item[field] = str(value) if field == "custom_emoji_id" else value
+        user = getattr(ent, "user", None)
+        if user is not None:
+            try:
+                item["user"] = user.to_dict()
+            except Exception:
+                pass
+        converted.append(item)
+    return converted
 
 
-@bot.message_handler(content_types=['text', 'photo', 'video', 'document', 'voice', 'audio', 'sticker', 'animation'],
-                     func=lambda m: is_admin(m.from_user.id) and user_states.get(m.from_user.id) == "learn_emoji")
-def handle_learn_emoji(message: types.Message):
-    uid = message.from_user.id
-    if message.text and message.text.strip() == "/cancel":
-        user_states.pop(uid, None)
-        send(message.chat.id, "❌ Cancelled\n/start")
-        return
-    text = message.text if message.text else (message.caption or "")
-    ents = message.entities if message.text else message.caption_entities
-    learned, new = learn_emojis_from(text, ents)
-    if learned:
-        save_data(data)
-        send(message.chat.id, f"✅ {learned} emoji mile ({new} naye). Total learned: {len(data['premium_emoji_map'])}\n\nAur bhejo ya /cancel")
+def send_premium(chat_id: int, text: str, reply_markup=None, raw_kb: dict = None,
+                 original_entities=None) -> bool:
+    try:
+        # Original Telegram entities take priority: same-looking premium emojis
+        # can have different IDs, and each ID must stay attached to its position.
+        if original_entities is not None:
+            clean = text
+            ents = original_entities
+            api_entities = entities_to_api(ents)
+        else:
+            clean, ents = convert_premium_emojis(text)
+            api_entities = entities_to_api(ents)
+
+        payload = {"text": clean, "disable_web_page_preview": True}
+        if api_entities:
+            payload["entities"] = api_entities
+        if raw_kb:
+            payload["reply_markup"] = raw_kb
+        elif reply_markup:
+            payload["reply_markup"] = {"inline_keyboard": [[{"text": b.text, "url": b.url} for b in row] for row in reply_markup.keyboard]}
+
+        payload["chat_id"] = chat_id
+        r = requests.post(f"{API_URL}/sendMessage", json=payload, timeout=20)
+        try:
+            result = r.json()
+        except Exception:
+            result = {}
+
+        if r.ok and result.get("ok"):
+            return True
+
+        logger.warning("sendMessage API failed (%s): %s",
+                       r.status_code, result.get("description", r.text[:500]))
+        if raw_kb:
+            return False
+
+        if reply_markup:
+            bot.send_message(chat_id, clean, entities=ents if ents else None,
+                             reply_markup=reply_markup, disable_web_page_preview=True)
+        else:
+            bot.send_message(chat_id, clean, entities=ents if ents else None,
+                             disable_web_page_preview=True)
+        return True
+    except Exception as e:
+        logger.warning(f"send_premium {chat_id}: {e}")
+        return False
+
+
+def deliver_message(to_chat: int, msg: types.Message, raw_kb: dict = None) -> bool:
+    try:
+        caption = msg.caption or ""
+        source_caption_entities = getattr(msg, "caption_entities", None)
+        if source_caption_entities:
+            clean_cap, cap_ents = caption, source_caption_entities
+        else:
+            clean_cap, cap_ents = convert_premium_emojis(caption)
+
+        sent_msg = None
+        if msg.photo:
+            sent_msg = bot.send_photo(to_chat, msg.photo[-1].file_id, caption=clean_cap,
+                                      caption_entities=cap_ents if cap_ents else None)
+        elif msg.video:
+            sent_msg = bot.send_video(to_chat, msg.video.file_id, caption=clean_cap,
+                                      caption_entities=cap_ents if cap_ents else None,
+                                      supports_streaming=True)
+        elif msg.document:
+            sent_msg = bot.send_document(to_chat, msg.document.file_id, caption=clean_cap,
+                                         caption_entities=cap_ents if cap_ents else None)
+        elif msg.voice:
+            sent_msg = bot.send_voice(to_chat, msg.voice.file_id, caption=clean_cap,
+                                      caption_entities=cap_ents if cap_ents else None)
+        elif msg.audio:
+            sent_msg = bot.send_audio(to_chat, msg.audio.file_id, caption=clean_cap,
+                                      caption_entities=cap_ents if cap_ents else None)
+        elif msg.animation:
+            sent_msg = bot.send_animation(to_chat, msg.animation.file_id, caption=clean_cap,
+                                          caption_entities=cap_ents if cap_ents else None)
+        elif msg.sticker:
+            sent_msg = bot.send_sticker(to_chat, msg.sticker.file_id)
+        elif msg.text:
+            source_entities = getattr(msg, "entities", None)
+            return send_premium(to_chat, msg.text, raw_kb=raw_kb,
+                                original_entities=source_entities if source_entities else None)
+
+        if sent_msg and raw_kb:
+            if not apply_raw_keyboard(to_chat, sent_msg.message_id, raw_kb):
+                return False
+        return True
+    except Exception as e:
+        logger.warning(f"deliver {to_chat}: {e}")
+        return False
+
+
+# ═════════════════════════════════════════════
+# PANELS & MENUS
+# ═════════════════════════════════════════════
+def main_panel_kb() -> types.InlineKeyboardMarkup:
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    kb.add(
+        types.InlineKeyboardButton("📢 Broadcast", callback_data="menu_broadcast"),
+        types.InlineKeyboardButton("💬 Personal DM", callback_data="menu_personal"),
+    )
+    kb.add(
+        types.InlineKeyboardButton("⚙️ Join Content", callback_data="menu_joinmsg"),
+        types.InlineKeyboardButton("📊 Stats", callback_data="menu_stats"),
+    )
+    kb.add(
+        types.InlineKeyboardButton("🧠 Learn Emoji", callback_data="menu_learn"),
+        types.InlineKeyboardButton("🧹 Clear Emojis", callback_data="menu_clear_emoji"),
+    )
+    return kb
+
+def back_kb() -> types.InlineKeyboardMarkup:
+    kb = types.InlineKeyboardMarkup()
+    kb.add(types.InlineKeyboardButton("⬅️ Back", callback_data="menu_main"))
+    return kb
+
+def cancel_kb() -> types.InlineKeyboardMarkup:
+    kb = types.InlineKeyboardMarkup()
+    kb.add(types.InlineKeyboardButton("❌ Cancel", callback_data="cancel_chat"))
+    return kb
+
+def reply_user_kb(uid: int) -> types.InlineKeyboardMarkup:
+    kb = types.InlineKeyboardMarkup()
+    kb.add(types.InlineKeyboardButton("↩️ Reply", callback_data=f"replyto_{uid}"))
+    return kb
+
+def show_main_panel(chat_id: int, edit_msg_id: int | None = None, name: str = "Admin"):
+    txt = (
+        f"╔════════════════════════╗\n"
+        f"║  🤖 <b>CONTROL PANEL</b>  ║\n"
+        f"╚════════════════════════╝\n\n"
+        f"👑 Admin: <b>{name}</b>\n"
+        f"👥 Users: <b>{len(data['users'])}</b>\n"
+        f"📥 Requests: <b>{len(data['req_users'])}</b>\n"
+        f"🧠 Emojis: <b>{len(data.get('premium_emoji_map', {}))}</b>\n\n"
+        f"<i>Button dabao, section khul jaayega</i>"
+    )
+    kb = main_panel_kb()
+    if edit_msg_id:
+        try:
+            bot.edit_message_text(txt, chat_id, edit_msg_id, parse_mode="HTML", reply_markup=kb)
+            return
+        except Exception: pass
+    bot.send_message(chat_id, txt, parse_mode="HTML", reply_markup=kb)
+
+def show_join_manager(chat_id: int, msg_id: int = None):
+    contents = data.get("welcome_contents", [])
+    txt = "⚙️ <b>JOIN CONTENT MANAGER</b>\n\n"
+    
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    
+    if not contents:
+        txt += "<i>abhi koi content add nahi kiya hai.</i>"
     else:
-        send(message.chat.id, "❌ Koi premium emoji nahi mila. Premium emoji wala message bhejo.\n\n/cancel")
-
-
-# 🔄 STATES HANDLER
-@bot.message_handler(func=lambda m: is_admin(m.from_user.id) and user_states.get(m.from_user.id) in ["adding_text", "adding_button", "edit_select", "delete_select", "pin_select"])
-def handle_states(message: types.Message):
-    uid = message.from_user.id
-    state = user_states.get(uid, "")
-    if message.text == '/cancel': 
-        user_states.pop(uid, None)
-        send(message.chat.id, "❌ Cancelled\n/welcome")
-        return
+        for i, item in enumerate(contents):
+            t = item.get("type")
+            preview = item.get("content", "")[:20] if t == "text" else f"[{t.upper()}]"
+            btn_count = len(item.get("buttons", []))
+            txt += f"<b>{i+1}.</b> {preview} (🔘 {btn_count})\n"
+            
+            # Har content ke liye alag row me manage button aur delete button
+            kb.row(
+                types.InlineKeyboardButton(f"⚙️ Content {i+1}", callback_data=f"jmanage_{i}"),
+                types.InlineKeyboardButton(f"🗑 Delete {i+1}", callback_data=f"jdel_{i}")
+            )
+            
+    kb.add(types.InlineKeyboardButton("➕ Add New Content", callback_data="jadd"))
+    kb.add(types.InlineKeyboardButton("⬅️ Back to Panel", callback_data="menu_main"))
     
-    if state == "pin_select":
-        try:
-            idx = int(message.text.strip()) - 1
-            contents = data.get("welcome_contents", [])
-            if idx == -1: 
-                data["pinned_content"] = None
-                save_data(data)
-                send(message.chat.id, "✅ Pin removed!")
-            elif 0 <= idx < len(contents):
-                data["pinned_content"] = idx
-                save_data(data)
-                prev = contents[idx].get("content", contents[idx].get("filename", ""))[:30]
-                send(message.chat.id, f"📌 <b>PINNED!</b>\n\n#{idx+1}: {prev}...")
-            else: 
-                send(message.chat.id, "❌ Invalid!")
-        except: 
-            send(message.chat.id, "❌ Number!")
-        user_states.pop(uid, None)
-    elif state == "adding_text":
-        data["welcome_contents"].append({"type": "text", "content": message.text, "entities": entities_to_dicts(message.entities), "buttons": []})
-        save_data(data)
-        user_states.pop(uid, None)
-        send(message.chat.id, "✅ Text added! /welcome")
-    elif state == "adding_button":
-        lines = message.text.strip().split('\n')
-        try: 
-            content_idx = int(lines[0].strip()) - 1
-        except: 
-            send(message.chat.id, "❌ Pehli line: Content Number!\n\n/cancel")
-            return
-        contents = data.get("welcome_contents", [])
-        if content_idx < 0 or content_idx >= len(contents): 
-            send(message.chat.id, "❌ Invalid Content Number!\n\n/cancel")
-            return
-        added = 0
-        for li, line in enumerate(lines[1:], 1):
-            if '|' in line:
-                parts = line.split('|', 1)
-                rest = parts[1].strip()
-                btn_text = parts[0].strip()
-                btn_row = 0
-                if '/row:' in rest:
-                    up = rest.split('/row:')
-                    rest = up[0].strip()
-                    try: 
-                        btn_row = int(up[1].strip())
-                    except: 
-                        pass
-                if '/style:' in rest:
-                    up = rest.split('/style:')
-                    btn_url = up[0].strip()
-                    c = up[1].strip().lower() if len(up) > 1 else "blue"
-                else: 
-                    btn_url = rest
-                    c = "blue"
-                btn_color = COLOR_MAP.get(c, "primary")
-                if "buttons" not in contents[content_idx]: 
-                    contents[content_idx]["buttons"] = []
-                clean_btn_text, icon_emoji_id = button_label_and_icon(message, li, parts[0])
-                contents[content_idx]["buttons"].append({
-                    "text": clean_btn_text,
-                    "url": btn_url,
-                    "color": btn_color,
-                    "icon_emoji_id": icon_emoji_id,
-                    "row": btn_row
-                })
-                added += 1
-        if added > 0: 
-            save_data(data)
-            send(message.chat.id, f"✅ {added} buttons added to Content {content_idx+1}!\n/welcome")
-        else: 
-            send(message.chat.id, "❌ Koi button add nahi hua!\n\n/cancel")
-        user_states.pop(uid, None)
-    elif state == "edit_select":
-        contents = data.get("welcome_contents", [])
-        try:
-            idx = int(message.text.strip()) - 1
-            if 0 <= idx < len(contents): 
-                user_states[uid] = f"edit_save_{idx}"
-                send(message.chat.id, f"✏️ Edit #{idx+1}:\n/cancel")
-            else: 
-                user_states.pop(uid, None)
-                send(message.chat.id, "❌ Invalid!")
-        except: 
-            user_states.pop(uid, None)
-    elif state.startswith("edit_save_"):
-        idx = int(state.split("_")[-1])
-        contents = data.get("welcome_contents", [])
-        if 0 <= idx < len(contents) and message.text:
-            old = contents[idx]
-            if not old.get("is_file_id", False) and old["type"] != "text" and os.path.exists(old.get("content", "")): 
-                try:
-                    os.remove(old["content"])
-                except:
-                    pass
-            contents[idx] = {"type": "text", "content": message.text, "buttons": old.get("buttons", [])}
-            save_data(data)
-        user_states.pop(uid, None)
-        send(message.chat.id, "✅ Updated! /welcome")
-    elif state == "delete_select":
-        contents = data.get("welcome_contents", [])
-        try:
-            idx = int(message.text.strip()) - 1
-            if idx == -1: 
-                send(message.chat.id, "❌ Cancelled")
-            elif 0 <= idx < len(contents):
-                if data.get("pinned_content") == idx: 
-                    data["pinned_content"] = None
-                elif data.get("pinned_content") is not None and data["pinned_content"] > idx: 
-                    data["pinned_content"] -= 1
-                deleted = contents.pop(idx)
-                if not deleted.get("is_file_id", False) and deleted["type"] != "text" and os.path.exists(deleted.get("content", "")): 
-                    try:
-                        os.remove(deleted["content"])
-                    except:
-                        pass
-                save_data(data)
-                send(message.chat.id, "✅ Deleted! /welcome")
-        except: 
-            pass
-        user_states.pop(uid, None)
+    if msg_id:
+        try: bot.edit_message_text(txt, chat_id, msg_id, parse_mode="HTML", reply_markup=kb)
+        except: bot.send_message(chat_id, txt, parse_mode="HTML", reply_markup=kb)
+    else:
+        bot.send_message(chat_id, txt, parse_mode="HTML", reply_markup=kb)
 
-# 📨 USER → ADMIN FORWARDER
-@bot.message_handler(content_types=['text', 'photo', 'video', 'document', 'voice', 'audio', 'sticker', 'animation'], func=lambda m: not is_admin(m.from_user.id))
-def user_to_admin(message: types.Message):
-    user = message.from_user
-    if user.id not in data["users"]: 
-        data["users"].append(user.id)
-        save_data(data)
-    for aid in ADMIN_IDS:
-        try: 
-            bot.forward_message(aid, message.chat.id, message.message_id)
-        except: 
-            pass
-    try: 
-        send_premium(message.chat.id, "✅ Message sent to admin!")
-    except: 
-        pass
+# ═════════════════════════════════════════════
+# START & CALLBACKS
+# ═════════════════════════════════════════════
 
-# 📢 ADMIN BROADCAST
-@bot.message_handler(content_types=['text', 'photo', 'video', 'document', 'voice', 'audio', 'sticker', 'animation'], func=lambda m: is_admin(m.from_user.id) and not (m.text and m.text.startswith('/')))
-def admin_broadcast(message: types.Message):
-    users = data.get("users", [])
-    if not users: 
-        send(message.chat.id, "⚠️ No users!")
-        return
-    sent = 0
-    failed = 0
-    blocked_users = []
-    is_forwarded = message.forward_from or message.forward_from_chat
-    text_ents = entities_to_dicts(message.entities)
-    cap_ents = entities_to_dicts(message.caption_entities)
-    
-    for uid in users:
+GREETING_TEMPLATE = "Hello {name} 👋𝗕𝗿𝗼𝘁𝗵𝗲𝗿 𝗔𝗮𝗽𝗸𝗮 𝗥𝗲𝗾𝘂𝗲𝘀𝘁 𝗔𝗽𝗽𝗿𝗼𝘃𝗮𝗹 𝗛𝗼 𝗚𝗮𝘆𝗮 𝗛𝗮𝗶𝗻 📌📌"
+
+
+def user_display_name(user) -> str:
+    """User ka Telegram profile name (first + last). Na ho to @username, warna 'Friend'."""
+    parts = [getattr(user, "first_name", None), getattr(user, "last_name", None)]
+    name = " ".join(p for p in parts if p).strip()
+    if name:
+        return name
+    username = getattr(user, "username", None)
+    return f"@{username}" if username else "Friend"
+
+
+def send_greeting(chat_id: int, user) -> bool:
+    """Welcome content se pehle auto greeting bhejo, user ke naam ke saath."""
+    return send_premium(chat_id, GREETING_TEMPLATE.format(name=user_display_name(user)))
+
+
+def send_welcome_contents(chat_id: int, only_index: int | None = None,
+                          with_buttons: bool = True) -> bool:
+    """Send saved welcome content, preserving exact premium-emoji IDs and offsets.
+
+    only_index=None  -> saare contents bhejo
+    only_index=N     -> sirf contents[N] bhejo (content button ke liye, 0-based)
+    with_buttons     -> False ho to content bina buttons ke jayega
+    """
+    contents = data.get("welcome_contents", [])
+    if only_index is not None:
+        contents = [contents[only_index]] if 0 <= only_index < len(contents) else []
+    if not contents:
+        return False
+
+    sent_any = False
+    media_methods = {
+        "photo": ("sendPhoto", "photo"),
+        "video": ("sendVideo", "video"),
+        "document": ("sendDocument", "document"),
+        "audio": ("sendAudio", "audio"),
+        "voice": ("sendVoice", "voice"),
+        "animation": ("sendAnimation", "animation"),
+    }
+
+    for item in contents:
         try:
-            if is_forwarded:
-                bot.forward_message(uid, message.chat.id, message.message_id)
+            content_type = item.get("type", "text")
+            content = item.get("content", "")
+            caption = item.get("caption", "") or ""
+            raw_kb = build_raw_keyboard(item.get("buttons", [])) if with_buttons else None
+
+            if content_type == "text":
+                ok = send_premium(chat_id, content, raw_kb=raw_kb)
+                sent_any = sent_any or ok
+                continue
+
+            if content_type == "sticker":
+                bot.send_sticker(chat_id, content)
+                sent_any = True
+                continue
+
+            method_info = media_methods.get(content_type)
+            if not method_info:
+                logger.warning("Unknown welcome content type: %s", content_type)
+                continue
+
+            method, media_field = method_info
+
+            # Prefer the exact entities captured from the admin's original
+            # caption. This preserves duplicate-looking emojis with different IDs
+            # and their exact positions instead of remapping by visible glyph.
+            saved_entities = item.get("caption_entities")
+            if saved_entities is None:
+                _, converted_entities = convert_premium_emojis(caption)
+                caption_entities = entities_to_api(converted_entities)
             else:
-                if message.text:
-                    send_premium(uid, message.text, text_ents)
-                elif message.photo:
-                    cap = message.caption or ""
-                    send_media_with_caption(bot.send_photo, uid, message.photo[-1].file_id, cap, cap_ents)
-                elif message.video:
-                    cap = message.caption or ""
-                    send_media_with_caption(bot.send_video, uid, message.video.file_id, cap, cap_ents, supports_streaming=True)
-                elif message.document:
-                    cap = message.caption or ""
-                    send_media_with_caption(bot.send_document, uid, message.document.file_id, cap, cap_ents)
-                elif message.voice:
-                    cap = message.caption or ""
-                    send_media_with_caption(bot.send_voice, uid, message.voice.file_id, cap, cap_ents)
-                elif message.audio:
-                    cap = message.caption or ""
-                    send_media_with_caption(bot.send_audio, uid, message.audio.file_id, cap, cap_ents)
-                elif message.sticker:
-                    bot.send_sticker(uid, message.sticker.file_id)
-                elif message.animation:
-                    cap = message.caption or ""
-                    send_media_with_caption(bot.send_animation, uid, message.animation.file_id, cap, cap_ents)
-            sent += 1
+                caption_entities = saved_entities
+
+            payload = {
+                "chat_id": chat_id,
+                media_field: content,
+            }
+            if caption:
+                payload["caption"] = caption
+            if caption_entities:
+                payload["caption_entities"] = caption_entities
+            if raw_kb:
+                payload["reply_markup"] = raw_kb
+            if content_type == "video":
+                payload["supports_streaming"] = True
+
+            response = requests.post(
+                f"{API_URL}/{method}", json=payload, timeout=30
+            )
+            try:
+                result = response.json()
+            except Exception:
+                result = {}
+
+            if response.ok and result.get("ok"):
+                sent_any = True
+            else:
+                logger.warning(
+                    "Welcome %s failed (%s): %s",
+                    content_type, response.status_code,
+                    result.get("description", response.text[:500])
+                )
+
         except Exception as e:
-            error_msg = str(e)
-            if "Forbidden" in error_msg or "blocked" in error_msg.lower(): 
-                blocked_users.append(uid)
-            else: 
-                logger.error(f"BC {uid}: {e}")
-            failed += 1
-    
-    if blocked_users:
-        for buid in blocked_users:
-            if buid in data["users"]: 
-                data["users"].remove(buid)
-        save_data(data)
-    
-    report = f"✅ Sent: {sent}"
-    if failed > 0: 
-        report += f"\n❌ Failed: {failed}"
-    if blocked_users: 
-        report += f"\n🚫 Blocked (removed): {len(blocked_users)}"
-    send_html(message.chat.id, report)
+            logger.warning(
+                "send_welcome_contents chat_id=%s type=%s: %s",
+                chat_id, item.get("type"), e
+            )
 
-# 🌐 RENDER WEB SERVER
-app = Flask(__name__)
+    return sent_any
 
-@app.route('/')
-def home():
-    return "Bot is active on Render!"
+
+@bot.message_handler(commands=["start"])
+def cmd_start(m: types.Message):
+    add_user(m.from_user.id)
+    if is_admin(m.from_user.id):
+        states.pop(m.from_user.id, None)
+        show_main_panel(m.chat.id, name=m.from_user.first_name or "Admin")
+    else:
+        # Manual /start par bhi wahi configured welcome contents bhejo
+        # jo channel join request par bheje jaate hain.
+        # Sabse pehle auto greeting (user ke naam ke saath) jayegi.
+        send_greeting(m.chat.id, m.from_user)
+        if not send_welcome_contents(m.chat.id):
+            send_premium(m.chat.id, "hello! aap yahan message kar sakte ho, admin tak pahunchega. 🙂")
+
+def handle_content_button(c: types.CallbackQuery):
+    """Kisi bhi user ke liye: button dabane par Join Content #N usko bot me bhejo."""
+    try:
+        idx = int(c.data.split("_", 1)[1]) - 1
+    except (ValueError, IndexError):
+        idx = -1
+
+    contents = data.get("welcome_contents", [])
+    if not (0 <= idx < len(contents)):
+        try: bot.answer_callback_query(c.id, "❌ ye content ab available nahi hai", show_alert=True)
+        except Exception: pass
+        return
+
+    try: bot.answer_callback_query(c.id)
+    except Exception: pass
+    add_user(c.from_user.id)
+    # Button dabane par aaya content bina buttons ke jayega.
+    send_welcome_contents(c.from_user.id, only_index=idx, with_buttons=False)
+
+
+@bot.callback_query_handler(func=lambda c: True)
+def on_callback(c: types.CallbackQuery):
+    uid = c.from_user.id
+    # Content button (sendc_N) sabke liye chalega, admin panel buttons sirf admin ke liye.
+    if c.data and c.data.startswith("sendc_"):
+        handle_content_button(c)
+        return
+    if not is_admin(uid):
+        bot.answer_callback_query(c.id, "❌ sirf admin", show_alert=True)
+        return
+    cb = c.data
+    chat_id = c.message.chat.id
+    msg_id = c.message.message_id
+    bot.answer_callback_query(c.id)
+
+    if cb == "cancel_chat":
+        st = states.pop(uid, {})
+        if st.get("mode") == "personal_msg" and st.get("target"):
+            target = st["target"]
+            for aid in ADMIN_IDS:
+                if (aid, target) in notified_users:
+                    notified_users.remove((aid, target))
+        try: bot.edit_message_text("❌ chat closed.", chat_id, msg_id)
+        except: pass
+        show_main_panel(chat_id, name=c.from_user.first_name or "Admin")
+        return
+
+    if cb == "menu_main":
+        states.pop(uid, None)
+        show_main_panel(chat_id, edit_msg_id=msg_id, name=c.from_user.first_name or "Admin")
+        return
+
+    # ── JOIN CONTENT MANAGER ──
+    if cb == "menu_joinmsg":
+        show_join_manager(chat_id, msg_id)
+        return
+        
+    if cb == "jadd":
+        kb = types.InlineKeyboardMarkup(row_width=2)
+        kb.add(
+            types.InlineKeyboardButton("📝 Text", callback_data="jadd_text"),
+            types.InlineKeyboardButton("📁 Media", callback_data="jadd_media")
+        )
+        kb.add(types.InlineKeyboardButton("⬅️ Back", callback_data="menu_joinmsg"))
+        try: bot.edit_message_text("➕ <b>Naya Content Add Karein</b>\n\nKaunsa type add karna hai?", chat_id, msg_id, parse_mode="HTML", reply_markup=kb)
+        except: bot.send_message(chat_id, "➕ <b>Naya Content Add Karein</b>\n\nKaunsa type add karna hai?", parse_mode="HTML", reply_markup=kb)
+        return
+        
+    if cb == "jadd_text":
+        states[uid] = {"mode": "jadd_text"}
+        try: bot.edit_message_text("📝 Apna text message bhejein.\n\n(yeh content add ho jayega)", chat_id, msg_id, reply_markup=cancel_kb())
+        except: bot.send_message(chat_id, "📝 Apna text message bhejein.", reply_markup=cancel_kb())
+        return
+        
+    if cb == "jadd_media":
+        states[uid] = {"mode": "jadd_media"}
+        try: bot.edit_message_text("📁 Apni file/photo/video bhejein.\n\nCaption bhi de sakte hain.", chat_id, msg_id, reply_markup=cancel_kb())
+        except: bot.send_message(chat_id, "📁 Apni file/photo/video bhejein.", reply_markup=cancel_kb())
+        return
+        
+    if cb.startswith("jdel_"):
+        idx = int(cb.split("_")[1])
+        contents = data.get("welcome_contents", [])
+        if 0 <= idx < len(contents):
+            contents.pop(idx)
+            save_data()
+        show_join_manager(chat_id, msg_id)
+        return
+
+    if cb.startswith("jmanage_"):
+        idx = int(cb.split("_")[1])
+        contents = data.get("welcome_contents", [])
+        if 0 <= idx < len(contents):
+            item = contents[idx]
+            btn_count = len(item.get("buttons", []))
+            txt = f"⚙️ <b>MANAGE CONTENT #{idx+1}</b>\n\n"
+            txt += f"Type: {item['type'].upper()}\n"
+            if item['type'] == 'text': txt += f"Text: {item['content'][:50]}...\n"
+            else: txt += f"Caption: {item.get('caption', 'None')}\n"
+            txt += f"🔘 Buttons: {btn_count}"
+            
+            kb = types.InlineKeyboardMarkup()
+            kb.add(types.InlineKeyboardButton("🔘 Set Buttons", callback_data=f"jbtn_{idx}"))
+            kb.add(types.InlineKeyboardButton("🗑 Delete This", callback_data=f"jdel_{idx}"))
+            kb.add(types.InlineKeyboardButton("⬅️ Back", callback_data="menu_joinmsg"))
+            
+            try: bot.edit_message_text(txt, chat_id, msg_id, parse_mode="HTML", reply_markup=kb)
+            except: bot.send_message(chat_id, txt, parse_mode="HTML", reply_markup=kb)
+        return
+
+    if cb.startswith("jbtn_"):
+        idx = int(cb.split("_")[1])
+        states[uid] = {"mode": "jbtn_input", "target": idx}
+        txt = (
+            f"🔘 <b>Set Buttons for Content #{idx+1}</b>\n\n"
+            "format:\n"
+            "<code>Text 1 | https://url1.com/blue/row:1\n"
+            "Text 2 | https://url2.com/green/row:2\n"
+            "Text 3 | https://url3.com/red/row:3</code>\n\n"
+            "• har button ka alag <b>row</b> number do to sab alag line me aayenge\n"
+            "• same row number do to side-by-side aayenge\n"
+            "• row na likho to bhi har button alag line me aayega\n"
+            "• color optional hai: blue / green / red\n\n"
+            "📩 <b>Content button:</b> URL ki jagah content number likho (jaise <code>1</code>), "
+            "to button dabane par wo content user ko bot me aa jayega.\n"
+            "<code>Check now 🚀 | 1 /green/row:1</code>\n"
+            "(number wahi hai jo Join Content list me 1., 2. likha hota hai)"
+        )
+        try: bot.edit_message_text(txt, chat_id, msg_id, parse_mode="HTML", reply_markup=cancel_kb())
+        except: bot.send_message(chat_id, txt, parse_mode="HTML", reply_markup=cancel_kb())
+        return
+
+    # (BROADCAST & OTHER PANELS remain same)
+    if cb == "menu_broadcast":
+        states[uid] = {"mode": "broadcast_wait_msg"}
+        txt = (
+            "📢 <b>BROADCAST</b>\n\n"
+            "Jis message ko sab users ko bhejna hai, wahi message yahan bhej de."
+        )
+        try: bot.edit_message_text(txt, chat_id, msg_id, parse_mode="HTML", reply_markup=back_kb())
+        except: bot.send_message(chat_id, txt, parse_mode="HTML", reply_markup=back_kb())
+        return
+
+    if cb == "bc_with_buttons":
+        st = states.get(uid, {})
+        if st.get("mode") == "broadcast_buttons_wait":
+            st["mode"] = "broadcast_buttons_input"
+            states[uid] = st
+            try: bot.edit_message_text("🔘 Buttons bhejein (format: Text | url ya content number /color/row:X)", chat_id, msg_id, reply_markup=cancel_kb())
+            except: bot.send_message(chat_id, "🔘 Buttons bhejein", reply_markup=cancel_kb())
+        return
+
+    if cb == "bc_no_buttons":
+        st = states.get(uid, {})
+        if st.get("mode") == "broadcast_buttons_wait":
+            saved_msg = st.get("saved_msg")
+            states.pop(uid, None)
+            if saved_msg: do_broadcast(uid, chat_id, saved_msg, [])
+        return
+
+    if cb == "menu_personal":
+        states[uid] = {"mode": "personal_waitid"}
+        try: bot.edit_message_text("💬 User ID bhejein jisko DM karna hai.", chat_id, msg_id, reply_markup=back_kb())
+        except: bot.send_message(chat_id, "💬 User ID bhejein.", reply_markup=back_kb())
+        return
+
+    if cb.startswith("replyto_"):
+        target = int(cb.split("_", 1)[1])
+        states[uid] = {"mode": "personal_msg", "target": target}
+        try: bot.edit_message_text(f"↩️ REPLY MODE ON\nUser: {target}", chat_id, msg_id, reply_markup=cancel_kb())
+        except: bot.send_message(chat_id, f"↩️ REPLY MODE ON\nUser: {target}", reply_markup=cancel_kb())
+        return
+
+    if cb == "menu_stats":
+        txt = f"📊 users: {len(data['users'])}\n📥 requests: {len(data['req_users'])}\n🧠 emojis: {len(data.get('premium_emoji_map', {}))}"
+        try: bot.edit_message_text(txt, chat_id, msg_id, reply_markup=back_kb())
+        except: bot.send_message(chat_id, txt, reply_markup=back_kb())
+        return
+        
+    if cb == "menu_learn":
+        states[uid] = {"mode": "learn_emoji"}
+        try: bot.edit_message_text("🧠 Premium emojis bhejein, main ID nikal lunga.", chat_id, msg_id, reply_markup=cancel_kb())
+        except: bot.send_message(chat_id, "🧠 Premium emojis bhejein.", reply_markup=cancel_kb())
+        return
+
+    if cb == "menu_clear_emoji":
+        data["premium_emoji_map"] = {}
+        save_data()
+        try: bot.edit_message_text("✅ saare emojis clear ho gaye.", chat_id, msg_id, reply_markup=back_kb())
+        except: bot.send_message(chat_id, "✅ saare emojis clear ho gaye.", reply_markup=back_kb())
+        return
+
+# ═════════════════════════════════════════════
+# BROADCAST EXECUTOR
+# ═════════════════════════════════════════════
+def do_broadcast(admin_uid: int, chat_id: int, saved_msg: types.Message, btns: list):
+    raw_kb = build_raw_keyboard(btns)
+    users = list(data["users"])
+    send_premium(chat_id, f"📢 broadcasting to {len(users)} users...")
+    sent = failed = 0
+    for u in users:
+        if deliver_message(u, saved_msg, raw_kb=raw_kb): sent += 1
+        else: failed += 1
+    send_premium(chat_id, f"✅ sent: {sent}\n❌ failed: {failed}")
+    show_main_panel(chat_id, name="Admin")
+
+# ═════════════════════════════════════════════
+# ADMIN STATE HANDLER
+# ═════════════════════════════════════════════
+@bot.message_handler(
+    content_types=["text", "photo", "video", "document", "voice", "audio", "sticker", "animation"],
+    func=lambda m: is_admin(m.from_user.id) and m.from_user.id in states
+)
+def admin_state_handler(m: types.Message):
+    uid = m.from_user.id
+    st = states.get(uid, {})
+    mode = st.get("mode")
+
+    if mode == "jadd_text":
+        data["welcome_contents"].append({"type": "text", "content": m.text.strip(), "caption": "", "buttons": []})
+        save_data()
+        states.pop(uid, None)
+        show_join_manager(m.chat.id)
+        return
+        
+    if mode == "jadd_media":
+        mtype, file_id = None, None
+        if m.photo: mtype, file_id = "photo", m.photo[-1].file_id
+        elif m.video: mtype, file_id = "video", m.video.file_id
+        elif m.document: mtype, file_id = "document", m.document.file_id
+        elif m.audio: mtype, file_id = "audio", m.audio.file_id
+        elif m.voice: mtype, file_id = "voice", m.voice.file_id
+        
+        if not file_id:
+            send_premium(m.chat.id, "❌ koi valid media nahi mila.")
+            return
+            
+        # Store Telegram's original caption entities, including each exact
+        # custom_emoji_id and UTF-16 offset. Do not infer IDs from emoji glyphs.
+        original_caption_entities = entities_to_api(
+            getattr(m, "caption_entities", None)
+        )
+        data["welcome_contents"].append({
+            "type": mtype,
+            "content": file_id,
+            "caption": m.caption or "",
+            "caption_entities": original_caption_entities,
+            "buttons": []
+        })
+        save_data()
+        states.pop(uid, None)
+        show_join_manager(m.chat.id)
+        return
+        
+    if mode == "jbtn_input":
+        idx = st.get("target")
+        btns = parse_buttons(m.text or "")
+        if not btns:
+            send_premium(m.chat.id, "❌ koi valid button nahi mila.")
+            return
+        if 0 <= idx < len(data["welcome_contents"]):
+            data["welcome_contents"][idx]["buttons"] = btns
+            save_data()
+        states.pop(uid, None)
+        show_join_manager(m.chat.id)
+        return
+
+    if mode == "personal_waitid":
+        if not m.text or not m.text.strip().isdigit():
+            send_premium(m.chat.id, "❌ user_id number hona chahiye")
+            return
+        target = int(m.text.strip())
+        states[uid] = {"mode": "personal_msg", "target": target}
+        send_premium(m.chat.id, f"↩️ REPLY MODE ON. User: {target}")
+        return
+
+    if mode == "personal_msg":
+        target = st.get("target")
+        if target: deliver_message(target, m)
+        return
+
+    if mode == "broadcast_wait_msg":
+        states[uid] = {"mode": "broadcast_buttons_wait", "saved_msg": m}
+        kb = types.InlineKeyboardMarkup(row_width=2)
+        kb.add(types.InlineKeyboardButton("🔘 Haan", callback_data="bc_with_buttons"), types.InlineKeyboardButton("⏭️ Nahi", callback_data="bc_no_buttons"))
+        bot.send_message(m.chat.id, "is message ke saath buttons lagane hain?", reply_markup=kb)
+        return
+
+    if mode == "broadcast_buttons_input":
+        saved_msg = st.get("saved_msg")
+        btns = parse_buttons(m.text or "")
+        states.pop(uid, None)
+        if saved_msg: do_broadcast(uid, m.chat.id, saved_msg, btns)
+        return
+
+    if mode == "learn_emoji":
+        learned = 0
+        for ent in m.entities or []:
+            if ent.type == "custom_emoji":
+                start, length = ent.offset * 2, ent.length * 2
+                emoji_char = m.text.encode('utf-16-le')[start:start+length].decode('utf-16-le')
+                if emoji_char not in data["premium_emoji_map"]: data["premium_emoji_map"][emoji_char] = []
+                if ent.custom_emoji_id not in data["premium_emoji_map"][emoji_char]: data["premium_emoji_map"][emoji_char].append(ent.custom_emoji_id)
+                learned += 1
+        if learned: save_data(); send_premium(m.chat.id, f"✅ {learned} emojis learned.")
+        else: send_premium(m.chat.id, "❌ koi premium emoji nahi mila.")
+
+# ═════════════════════════════════════════════
+# JOIN REQUEST & USER MESSAGES
+# ═════════════════════════════════════════════
+@bot.chat_join_request_handler()
+def on_join_request(req: types.ChatJoinRequest):
+    uid = req.from_user.id
+    add_req_user(uid)
+    send_greeting(uid, req.from_user)  # sabse pehle greeting
+    send_welcome_contents(uid)
+
+@bot.message_handler(
+    content_types=["text", "photo", "video", "document", "voice", "audio", "sticker", "animation"],
+    func=lambda m: not is_admin(m.from_user.id)
+)
+def user_to_admin(m: types.Message):
+    add_user(m.from_user.id)
+    u = m.from_user
+    for aid in ADMIN_IDS:
+        try:
+            admin_state = states.get(aid, {})
+            if admin_state.get("mode") == "personal_msg" and admin_state.get("target") != u.id:
+                bot.forward_message(aid, m.chat.id, m.message_id)
+                continue
+                
+            if (aid, u.id) not in notified_users:
+                header = f"📨 <b>NEW MESSAGE</b>\n👤 {u.first_name or ''}{(' @' + u.username) if u.username else ''}\n🆔 <code>{u.id}</code>"
+                bot.send_message(aid, header, parse_mode="HTML")
+                notified_users.add((aid, u.id))
+            
+            bot.forward_message(aid, m.chat.id, m.message_id)
+            bot.send_message(aid, "⬆️ reply karne ke liye:", reply_markup=reply_user_kb(u.id))
+        except Exception as e:
+            logger.warning(f"admin fwd {aid}: {e}")
+
+# ═════════════════════════════════════════════
+# RENDER keep-alive
+# ═════════════════════════════════════════════
+flask_app = Flask(__name__)
+
+@flask_app.route("/")
+def home(): return "ok"
 
 def run_web():
     port = int(os.environ.get("PORT", 8000))
-    app.run('0.0.0.0', port=port)
-
-# 🚀 MAIN ENTRYPOINT
-def main():
-    logger.info("🤖 ALL-IN-ONE BOT STARTING...")
-    
-    threading.Thread(target=run_web, daemon=True).start()
-    
-    logger.info(f"💾 Data Path: {DATA_FILE}")
-    if os.path.exists(DATA_FILE):
-        try:
-            with open(DATA_FILE, 'r') as f: 
-                json.load(f)
-        except:
-            logger.warning("⚠️ Corrupt data.json deleted")
-            os.remove(DATA_FILE)
-            global data
-            data = DEFAULT_DATA.copy()
-            save_data(data)
-            
-    bot_info = bot.get_me()
-    logger.info(f"✅ @{bot_info.username}")
-    logger.info(f"💎 Learned Premium Emojis: {len(data.get('premium_emoji_map', {}))}")
-    logger.info(f"📥 Join Accept: {'ON' if data.get('join_enabled', True) else 'OFF'}")
-    logger.info(f"🎯 ALL FEATURES ACTIVE!")
-    bot.infinity_polling(timeout=10, long_polling_timeout=5)
+    flask_app.run("0.0.0.0", port=port)
 
 if __name__ == "__main__":
-    main()
+    logger.info("starting...")
+    threading.Thread(target=run_web, daemon=True).start()
+    try: bot.get_me()
+    except Exception as e: logger.error(e)
+    bot.infinity_polling(timeout=20, long_polling_timeout=10)
