@@ -156,11 +156,67 @@ def button_content_ids(b: dict) -> list | None:
     return None
 
 
-def parse_buttons(text: str) -> list:
-    """Parse button lines: Text | URL ya content number(s) /color/row:N (order kuch bhi)."""
+_VS = "︎️"  # variation selectors: ⭐ aur ⭐️ same emoji hain, bas ye invisible char alag hota hai
+_EMOJI_CHARS = (
+    "\U0001F000-\U0001FAFF←-⇿⌀-⏿■-◿☀-➿⤀-⥿"
+    "⬀-⯿©®‼⁉™ℹ〰〽㊗㊙"
+)
+_EDGE_START = re.compile(f"^([{_EMOJI_CHARS}])")
+_EDGE_END = re.compile(f"([{_EMOJI_CHARS}])[{_VS}‍]*$")
+
+
+def edge_emoji(label: str) -> str | None:
+    """Label ke shuru ya ant me koi emoji ho to wo (warna None)."""
+    m = _EDGE_START.search(label) or _EDGE_END.search(label)
+    return m.group(1) if m else None
+
+
+def _glyph_pattern(glyph: str) -> str:
+    """Emoji ka regex, variation selector (FE0F/FE0E) ke farq ko ignore karta hai."""
+    return "".join(re.escape(ch) + f"[{_VS}]*" for ch in glyph if ch not in _VS)
+
+
+def extract_button_icon(label: str, label_emojis: list) -> tuple:
+    """Label ke SHURU ya ANT me premium emoji ho to use button icon bana do.
+    Returns (naya_label, icon_id ya None).
+
+    1) Pehle wo premium emojis jo admin ne isi message me seedha bheje (exact ID).
+    2) Phir 'Learn Emoji' me sikhaye gaye emojis (plain emoji type kiya ho to).
+    Telegram button me icon hamesha text se PEHLE dikhta hai, chahe emoji label ke ant me likha ho.
+    Agar emoji hatane ke baad label khali ho jaye to emoji ko text hi rehne dete hain."""
+    candidates = [(g, str(cid)) for g, cid in label_emojis]
+    emoji_map = data.get("premium_emoji_map", {})
+    for glyph in sorted(emoji_map, key=len, reverse=True):   # lamba emoji (ZWJ) pehle
+        ids = emoji_map[glyph]
+        if glyph and ids:
+            candidates.append((glyph, str(ids[0])))
+
+    for glyph, cid in candidates:
+        pat = _glyph_pattern(glyph)
+        if not pat:
+            continue
+        for rx in ("^" + pat, pat + "$"):
+            m = re.search(rx, label)
+            if m:
+                rest = (label[:m.start()] + label[m.end():]).strip()
+                if rest:
+                    return rest, cid
+    return label, None
+
+
+def parse_buttons(text: str, entities=None) -> list:
+    """Parse button lines: Text | URL ya content number(s) /color/row:N (order kuch bhi).
+    entities = admin ke message ki entities, taaki seedha bheje premium emoji ka exact ID mil sake."""
     btns = []
     if not text:
         return btns
+
+    u16 = text.encode("utf-16-le")
+    custom_ents = [e for e in (entities or [])
+                   if getattr(e, "type", None) == "custom_emoji" and getattr(e, "custom_emoji_id", None)]
+
+    def u16len(s: str) -> int:
+        return len(s.encode("utf-16-le")) // 2
 
     color_map = {
         "blue": "primary", "primary": "primary",
@@ -168,15 +224,29 @@ def parse_buttons(text: str) -> list:
         "red": "danger", "danger": "danger",
     }
 
-    for line in text.strip().splitlines():
+    pos = 0
+    for raw_line in text.splitlines(keepends=True):
+        line_start = pos
+        pos += len(raw_line)
+        line = raw_line.rstrip("\r\n")
         if "|" not in line:
             continue
 
-        label, value = line.split("|", 1)
-        label = label.strip()
+        label_raw, value = line.split("|", 1)
+        lead = len(label_raw) - len(label_raw.lstrip())
+        label = label_raw.strip()
         value = value.strip()
         if not label or not value:
             continue
+
+        # Is label ke andar admin ne jo premium emojis seedha bheje (glyph, exact ID)
+        lbl_start = u16len(text[:line_start + lead])
+        lbl_end = lbl_start + u16len(label)
+        label_emojis = [
+            (u16[e.offset * 2:(e.offset + e.length) * 2].decode("utf-16-le"), e.custom_emoji_id)
+            for e in custom_ents
+            if lbl_start <= e.offset and e.offset + e.length <= lbl_end
+        ]
 
         color = None
         row = None  # None = user ne row nahi diya -> button apni alag line me aayega
@@ -213,15 +283,10 @@ def parse_buttons(text: str) -> list:
         elif not url.startswith(("http://", "https://", "tg://")):
             continue
 
-        # Premium custom emoji can be used as the button icon when placed
-        # at the beginning of the label. Telegram displays it before the text.
-        icon_custom_emoji_id = None
-        emoji_map = data.get("premium_emoji_map", {})
-        for premium_emoji, emoji_ids in emoji_map.items():
-            if premium_emoji and label.startswith(premium_emoji) and emoji_ids:
-                icon_custom_emoji_id = str(emoji_ids[0])  # Keep button icon mapping stable for duplicate plain-text emojis
-                label = label[len(premium_emoji):].lstrip()
-                break
+        # Premium emoji label ke shuru ya ant me ho to button ka icon ban jata hai
+        label, icon_custom_emoji_id = extract_button_icon(label, label_emojis)
+        # Emoji tha par icon nahi bana -> admin ko batane ke liye yaad rakho
+        emoji_no_icon = None if icon_custom_emoji_id else edge_emoji(label)
 
         btns.append({
             "text": label,
@@ -229,7 +294,8 @@ def parse_buttons(text: str) -> list:
             "content_ids": content_ids,
             "color": color,
             "row": row,
-            "icon_custom_emoji_id": icon_custom_emoji_id
+            "icon_custom_emoji_id": icon_custom_emoji_id,
+            "emoji_no_icon": emoji_no_icon,
         })
         if len(btns) >= 10:
             break
@@ -285,15 +351,72 @@ def build_reply_keyboard(btns: list, styled: bool = True) -> dict | None:
 # ═════════════════════════════════════════════
 # TELEGRAM INLINE KEYBOARD HELPER
 # ═════════════════════════════════════════════
+MARKUP_ERROR_HINTS = ("button", "emoji", "style", "icon", "reply markup", "reply_markup")
+
+
+def degrade_markup(raw_kb, level: int):
+    """level 1: premium icons hatao (color rahe). level 2: icons + color dono hatao."""
+    if not isinstance(raw_kb, dict):
+        return raw_kb
+    for key in ("inline_keyboard", "keyboard"):
+        if key in raw_kb:
+            out = dict(raw_kb)
+            out[key] = [
+                [
+                    {k: v for k, v in btn.items()
+                     if not (k == "icon_custom_emoji_id" or (level >= 2 and k == "style"))}
+                    for btn in row
+                ]
+                for row in raw_kb[key]
+            ]
+            return out
+    return raw_kb
+
+
+def markup_variants(raw_kb) -> list:
+    """[original, bina icon, bina icon+color] (sirf jo ek dusre se alag hon)."""
+    variants = [raw_kb]
+    for level in (1, 2):
+        v = degrade_markup(raw_kb, level)
+        if v != variants[-1]:
+            variants.append(v)
+    return variants
+
+
+def post_api(method: str, payload: dict, timeout: int = 20):
+    """Telegram API call. Button icon/color reject ho jaye to pehle bina icon (color bachakar),
+    phir bina icon/color ke dobara try karta hai, taaki message/content poora na ruke.
+    Returns (response, result_json)."""
+    markup = payload.get("reply_markup")
+    variants = markup_variants(markup) if markup else [None]
+    response, result = None, {}
+    for i, mk in enumerate(variants):
+        body = dict(payload)
+        if mk is not None:
+            body["reply_markup"] = mk
+        response = requests.post(f"{API_URL}/{method}", json=body, timeout=timeout)
+        try:
+            result = response.json()
+        except Exception:
+            result = {}
+        if response.ok and result.get("ok"):
+            if i > 0:
+                logger.warning("%s: button icon/color Telegram ne reject kiya, simple version bheja", method)
+            return response, result
+        desc = str(result.get("description", response.text[:300])).lower()
+        if i + 1 >= len(variants) or not any(h in desc for h in MARKUP_ERROR_HINTS):
+            break
+    return response, result
+
+
 def apply_raw_keyboard(chat_id: int, message_id: int, raw_kb: dict) -> bool:
     """Attach a styled inline keyboard and report Telegram API errors."""
     try:
-        response = requests.post(
-            f"{API_URL}/editMessageReplyMarkup",
-            json={"chat_id": chat_id, "message_id": message_id, "reply_markup": raw_kb},
-            timeout=20,
+        response, result = post_api(
+            "editMessageReplyMarkup",
+            {"chat_id": chat_id, "message_id": message_id, "reply_markup": raw_kb},
+            20,
         )
-        result = response.json()
         if response.ok and result.get("ok"):
             return True
         logger.warning(
@@ -349,11 +472,7 @@ def send_premium(chat_id: int, text: str, reply_markup=None, raw_kb: dict = None
             payload["reply_markup"] = {"inline_keyboard": [[{"text": b.text, "url": b.url} for b in row] for row in reply_markup.keyboard]}
 
         payload["chat_id"] = chat_id
-        r = requests.post(f"{API_URL}/sendMessage", json=payload, timeout=20)
-        try:
-            result = r.json()
-        except Exception:
-            result = {}
+        r, result = post_api("sendMessage", payload, 20)
 
         if r.ok and result.get("ok"):
             return True
@@ -537,18 +656,14 @@ def current_labels() -> list:
     return [b.get("text") for b in data.get("bottom_buttons", []) if b.get("text")]
 
 
-def has_style_extras(btns: list) -> bool:
-    return any(b.get("color") or b.get("icon_custom_emoji_id") for b in btns)
-
-
 def send_text_with_bottom_kb(chat_id: int, text: str, remove_if_empty: bool = False) -> bool:
     """Text bhejo aur usi message ke saath neeche wali keyboard attach karo.
-    Color/icon reject hon to bina color/icon ke, wo bhi fail ho to sirf text."""
+    Icon reject ho to bina icon (color ke saath), phir bina color ke (post_api ye khud karta hai);
+    keyboard hi na lage to sirf text."""
     btns = data.get("bottom_buttons") or []
     if btns:
-        for styled in ([True, False] if has_style_extras(btns) else [False]):
-            if send_premium(chat_id, text, raw_kb=build_reply_keyboard(btns, styled=styled)):
-                return True
+        if send_premium(chat_id, text, raw_kb=build_reply_keyboard(btns)):
+            return True
     elif remove_if_empty:
         # Admin ne buttons hata diye hon to user ki purani keyboard bhi hat jaye
         if send_premium(chat_id, text, raw_kb={"remove_keyboard": True}):
@@ -633,13 +748,7 @@ def send_welcome_contents(chat_id: int, only_indexes: list | None = None,
             if content_type == "video":
                 payload["supports_streaming"] = True
 
-            response = requests.post(
-                f"{API_URL}/{method}", json=payload, timeout=30
-            )
-            try:
-                result = response.json()
-            except Exception:
-                result = {}
+            response, result = post_api(method, payload, 30)
 
             if response.ok and result.get("ok"):
                 sent_any = True
@@ -790,12 +899,12 @@ def process_pending(notify_chat: int | None = None):
             cid, uid = it.get("chat_id"), it.get("user_id")
             name = it.get("name") or "Friend"
             welcomed = False
-            if not it.get("welcomed"):
-                greeted = send_greeting(uid, name)
-                content_ok = send_welcome_contents(uid)
-                welcomed = bool(greeted or content_ok)
-                if welcomed:
-                    delivered += 1
+            # Accept ke time content hamesha bhejo (pehle request par ja chuka ho tab bhi)
+            greeted = send_greeting(uid, name)
+            content_ok = send_welcome_contents(uid)
+            welcomed = bool(greeted or content_ok)
+            if welcomed:
+                delivered += 1
             status, err = approve_request(cid, uid)
             if status == "ok":
                 approved += 1
@@ -960,6 +1069,20 @@ def show_pending_manager(chat_id: int, msg_id: int | None = None):
     kb.add(types.InlineKeyboardButton("🕘 Purani Requests Approve", callback_data="pend_old"))
     kb.add(types.InlineKeyboardButton("⬅️ Back", callback_data="menu_main"))
     edit_or_send(chat_id, msg_id, txt, kb)
+
+
+def icon_warning_text(btns: list) -> str:
+    """Jin buttons me emoji tha par premium icon nahi bana, unki list (warna khali)."""
+    miss = [(b["text"], b["emoji_no_icon"]) for b in btns if b.get("emoji_no_icon")]
+    if not miss:
+        return ""
+    lines = "\n".join(f"• {esc(g)} — <b>{esc(t)}</b>" for t, g in miss)
+    return (
+        "⚠️ <b>In emojis ka premium icon nahi bana</b> (normal emoji ki tarah dikhenge):\n"
+        f"{lines}\n\n"
+        "Fix: premium emoji ko seedha button ki line me bhejo (Premium account se), "
+        "ya pehle 🧠 <b>Learn Emoji</b> me us emoji ko add karo."
+    )
 
 
 def describe_button_target(b: dict) -> str:
@@ -1322,7 +1445,7 @@ def admin_state_handler(m: types.Message):
         
     if mode == "jbtn_input":
         idx = st.get("target")
-        btns = parse_buttons(m.text or "")
+        btns = parse_buttons(m.text or "", m.entities)
         if not btns:
             send_premium(m.chat.id, "❌ koi valid button nahi mila.")
             return
@@ -1331,10 +1454,13 @@ def admin_state_handler(m: types.Message):
             save_data()
         states.pop(uid, None)
         show_join_manager(m.chat.id)
+        warn = icon_warning_text(btns)
+        if warn:
+            notify(m.chat.id, warn)
         return
 
     if mode == "bb_input":
-        btns = parse_buttons(m.text or "")
+        btns = parse_buttons(m.text or "", m.entities)
         if not btns:
             send_premium(m.chat.id, "❌ koi valid button nahi mila. Format: Text | url ya content number /color/row:X")
             return
@@ -1347,6 +1473,9 @@ def admin_state_handler(m: types.Message):
         save_data()
         states.pop(uid, None)
         show_bottom_manager(m.chat.id)
+        warn = icon_warning_text(btns)
+        if warn:
+            notify(m.chat.id, warn)
         return
 
     if mode == "sweep_wait_chat":
@@ -1386,8 +1515,11 @@ def admin_state_handler(m: types.Message):
 
     if mode == "broadcast_buttons_input":
         saved_msg = st.get("saved_msg")
-        btns = parse_buttons(m.text or "")
+        btns = parse_buttons(m.text or "", m.entities)
         states.pop(uid, None)
+        warn = icon_warning_text(btns)
+        if warn:
+            notify(m.chat.id, warn)
         if saved_msg: do_broadcast(uid, m.chat.id, saved_msg, btns)
         return
 
@@ -1417,12 +1549,17 @@ def on_join_request(req: types.ChatJoinRequest):
         logger.warning("remember_chat: %s", e)
     name = user_display_name(req.from_user)
 
+    user_chat = getattr(req, "user_chat_id", None) or uid
+
     if data.get("auto_accept"):
         # ON: greeting + content bhejo, phir accept karo
-        accept_user(chat_id, uid, name, user_chat_id=getattr(req, "user_chat_id", None))
+        accept_user(chat_id, uid, name, user_chat_id=user_chat)
     else:
-        # OFF: request pending me save, ON karte hi accept + content jayega
-        add_pending(chat_id, uid, name)
+        # OFF: har request par content turant bhejo (jitni baar request, utni baar),
+        # request pending me bhi save rahegi. Accept hote waqt content phir se jayega.
+        send_greeting(user_chat, name)
+        send_welcome_contents(user_chat)
+        add_pending(chat_id, uid, name, welcomed=True)
 
 
 def _is_bottom_press(m: types.Message) -> bool:
@@ -1457,10 +1594,8 @@ def on_bottom_button(m: types.Message):
 
     if btn.get("url"):
         # Reply keyboard se seedha link nahi khul sakta: ek inline URL button bhejo
-        styled = build_raw_keyboard([{**btn, "row": 0}])
-        plain = build_raw_keyboard([{**btn, "row": 0, "color": None, "icon_custom_emoji_id": None}])
-        if not send_premium(m.chat.id, "👇 Neeche button dabao", raw_kb=styled):
-            send_premium(m.chat.id, "👇 Neeche button dabao", raw_kb=plain)
+        send_premium(m.chat.id, "👇 Neeche button dabao",
+                     raw_kb=build_raw_keyboard([{**btn, "row": 0}]))
 
 @bot.message_handler(
     content_types=["text", "photo", "video", "document", "voice", "audio", "sticker", "animation"],
