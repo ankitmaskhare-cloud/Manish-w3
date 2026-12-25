@@ -1,2 +1,4 @@
-pyTelegramBotAPI
-Flask
+pyTelegramBotAPI==4.23.0
+flask==3.0.3
+requests
+pymongo==4.10.1
