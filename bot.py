@@ -7,6 +7,8 @@ import re
 import time
 import html
 import requests
+import io
+from pymongo import MongoClient
 from flask import Flask
 import telebot
 from telebot import types
@@ -17,6 +19,7 @@ from telebot.apihelper import ApiTelegramException
 # CONFIG
 # ═════════════════════════════════════════════
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "9010876911:AAHgqBnfBl-xWg1mlscyMjkRHCysvbskxdo")
+MONGO_URI = os.environ.get("MONGO_URI", "mongodb+srv://amandahare794_db_user:2yi6cO2QLkrETkze@cluster0.h1ey6b5.mongodb.net/")  # TESTING ONLY, final me hata dena
 ADMIN_IDS = [8498419947, 7110890463]
 API_URL = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
@@ -42,31 +45,36 @@ DEFAULT_DATA = {
     "bottom_labels_seen": [],      # purane labels (stale keyboard handle karne ke liye)
 }
 
+# Har bot ka apna database (bot ID se), purane version wala hi naam
+mongo = MongoClient(MONGO_URI, serverSelectionTimeoutMS=20000)
+store = mongo[f"bot_{BOT_TOKEN.split(':')[0]}"]["data"]
+db_lock = threading.RLock()
+
 def load_data() -> dict:
-    if os.path.exists(DATA_FILE):
-        try:
+    # Database connect na ho to yahan error aayega aur bot rukega,
+    # taaki khaali data purane data ke upar save na ho jaye.
+    d = store.find_one({"_id": "main"})
+    first_run = d is None
+    if first_run:
+        d = {}
+        if os.path.exists(DATA_FILE):  # purana data.json ho to import
             with open(DATA_FILE, "r", encoding="utf-8") as f:
                 d = json.load(f)
-                # migrate old join_message to welcome_contents if exists
-                if "join_message" in d and not d.get("welcome_contents"):
-                    jm = d.pop("join_message")
-                    if isinstance(jm, dict) and jm.get("content"):
-                        d["welcome_contents"] = [jm]
-                    elif isinstance(jm, str) and jm:
-                        d["welcome_contents"] = [{"type": "text", "content": jm, "caption": "", "buttons": []}]
-                
-                for k, v in DEFAULT_DATA.items():
-                    if k not in d:
-                        d[k] = v.copy() if isinstance(v, (dict, list)) else v
-                return d
-        except Exception as e:
-            logger.error(f"load_data: {e}")
-    return {k: (v.copy() if isinstance(v, (dict, list)) else v) for k, v in DEFAULT_DATA.items()}
+    d.pop("_id", None)
+    jm = d.pop("join_message", None)
+    if jm and not d.get("welcome_contents"):
+        d["welcome_contents"] = [jm if isinstance(jm, dict) else {"type": "text", "content": jm, "caption": "", "buttons": []}]
+    for k, v in DEFAULT_DATA.items():
+        if k not in d:
+            d[k] = v.copy() if isinstance(v, (dict, list)) else v
+    if first_run:
+        store.replace_one({"_id": "main"}, d, upsert=True)
+    return d
 
 def save_data():
     try:
-        with open(DATA_FILE, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, ensure_ascii=False)
+        with db_lock:
+            store.replace_one({"_id": "main"}, data, upsert=True)
     except Exception as e:
         logger.error(f"save_data: {e}")
 
@@ -77,16 +85,23 @@ notified_users = set()
 def is_admin(uid: int) -> bool:
     return uid in ADMIN_IDS
 
+def _add_to_list(key: str, uid: int):
+    with db_lock:
+        if uid in data[key]:
+            return
+        data[key].append(uid)
+        try:
+            # sirf naya user add hota hai, poora data dobara nahi likhna padta
+            store.update_one({"_id": "main"}, {"$addToSet": {key: uid}}, upsert=True)
+        except Exception as e:
+            logger.error(f"add {key}: {e}")
+
 def add_user(uid: int):
-    if uid not in data["users"]:
-        data["users"].append(uid)
-        save_data()
+    _add_to_list("users", uid)
 
 def add_req_user(uid: int):
-    if uid not in data["req_users"]:
-        data["req_users"].append(uid)
+    _add_to_list("req_users", uid)
     add_user(uid)
-    save_data()
 
 # ═════════════════════════════════════════════
 # EMOJI CONVERTER
@@ -1109,6 +1124,13 @@ def show_bottom_manager(chat_id: int, msg_id: int | None = None):
         kb.add(types.InlineKeyboardButton("🗑 Clear All", callback_data="bb_clear"))
     kb.add(types.InlineKeyboardButton("⬅️ Back", callback_data="menu_main"))
     edit_or_send(chat_id, msg_id, txt, kb)
+
+
+@bot.message_handler(commands=["backup"], func=lambda m: is_admin(m.from_user.id))
+def cmd_backup(m: types.Message):
+    f = io.BytesIO(json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8"))
+    f.name = "data.json"
+    bot.send_document(m.chat.id, f, caption=f"Backup: {len(data['users'])} users")
 
 
 @bot.message_handler(commands=["start"])
